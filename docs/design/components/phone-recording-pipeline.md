@@ -128,15 +128,18 @@ Segment entry: `{filename, createdAtMs, durationMs, endMs, sizeBytes, width, hei
 - **Stills, not a second stream, for viewing a recording** —
   [`0015`](../decisions/0015-recording-stills.md): one extra draw and readback of a frame already
   being rendered, only when a controller asks, instead of a second encoder running all day.
-- **Live video off the recording encoder; LIVE is this pipeline** —
-  [`0016`](../decisions/0016-live-off-the-recording-encoder.md): `LiveTap` hands the encoder's
-  output to an LL-HLS relay while someone watches - no second encoder, no camera change. Refused
-  while recording from thermal `moderate`, where viewers fall back to stills. `setRecording(false)`
-  is LIVE mode: nothing written, everything else running, so record ⇄ live never reopens the
-  camera.
+- **LIVE is this pipeline** — [`0016`](../decisions/0016-live-off-the-recording-encoder.md):
+  `setRecording(false)` is LIVE mode: nothing written, everything else running, so record ⇄ live
+  never reopens the camera.
+- **The live view's own small encoder** — [`0018`](../decisions/0018-live-view-own-encoder.md):
+  while someone watches, each frame is drawn a second time, smaller, into a `LiveEncoder` whose
+  output `LiveTap` relays as LL-HLS. Sized by `LiveSizing` (heat, the smallest viewer's
+  `maxSize` hint, the recording's size); resized behind a discontinuity, never touching the
+  recording. A phone that won't run two encoders streams the recording itself, as 0016 did, and
+  refuses that while recording from thermal `moderate`.
 - **Bitrate follows what is encoded** — `EncoderBitrate`: size times the camera's measured frame
-  rate at the old flat 4Mbit/s's density at 1792x1008, 0.75-4Mbit/s; the frame-rate half changes
-  live, every 5s.
+  rate at the old flat 4Mbit/s's density at 1792x1008, 0.75-4Mbit/s for recordings and up to
+  1.5Mbit/s for the live view; the frame-rate half changes live, every 5s.
 - **Continuous encoder + motion-gated muxer + pre-roll ring** —
   [`0004`](../decisions/0004-recording-pipeline.md): keeps rotation gapless and lets a
   segment start *before* motion.

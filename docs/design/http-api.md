@@ -303,23 +303,40 @@ which happen many times per hour inside one process.
 `#EXT-X-VERSION:9`, `EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK≈1s`). Glass-to-glass
 latency close to `PART-HOLD-BACK` (down from plain HLS's ~4–6s — see
 [`../design/decisions/0007-live-preview-plain-hls.md`](decisions/0007-live-preview-plain-hls.md)).
-The stream comes off the camera pipeline's encoder (`LiveTap` →
-`LiveHlsRelay` → hand-rolled `TsMuxer`; `MediaMuxer` can't emit MPEG-TS), in `record` and `live`
-alike: `live` is the recording pipeline with recording off. `POST /api/live/start` begins
+The stream comes off the live view's own small encoder (`LiveEncoder` → `LiveTap` →
+`LiveHlsRelay` → hand-rolled `TsMuxer`; `MediaMuxer` can't emit MPEG-TS), which the camera
+pipeline draws each frame into, smaller, while someone is watching
+([`0018`](decisions/0018-live-view-own-encoder.md)), in `record` and `live` alike: `live` is the
+recording pipeline with recording off. `POST /api/live/start` begins
 broadcasting; a 15s no-request inactivity watchdog ends it, and `live` with no viewer for 2
 minutes drops to `standby`. Switching between `record` and `live` doesn't interrupt the stream.
 
-**While recording** the view is the recording itself - same view, size and bitrate - and the
-recording carries on untouched. The stream opens on the next keyframe (one is requested at
-start). `/live/*` is behind the normal bearer token — the controller
+**Size.** One live size for all viewers: the smallest of what heat allows (1280 on the long
+edge when cool, 960 at `light`, 640 from `moderate`), what the smallest current viewer asked for
+(`maxSize`, below, rounded up to 640/960/1280 so nobody is upscaled), and the recording's own
+encode size. Bitrate follows the size and frame rate as the recording's does, capped at 1.5Mbit/s.
+The size shrinks at once and grows only after the larger size has been allowed for 30s; each
+change restarts the live encoder only, and the playlist marks it `EXT-X-DISCONTINUITY`. The
+recording is never touched. `GET /api/camera/health` shows `live.size`, `live.cap`, `live.hints`,
+`live.bitRate` and `live.source`.
+
+**Viewer hint.** `maxSize=<w>x<h>` - the player's box on screen, in physical pixels - on
+`POST /api/live/start` and on every playlist or segment request. The phone keeps each size until
+no request has carried it for 15s, so a viewer who leaves stops counting without saying so.
+Malformed values are ignored. No hint is no preference: heat and the recording decide.
+
+**Fallback.** A phone that won't run a second encoder beside the recording's streams the recording
+itself, as before 0018 (`live.source` = `recordingEncoder`): same size and bitrate as the
+recording, no hints, and refused while recording from thermal `moderate`. The stream opens on the
+next keyframe (one is requested at start). `/live/*` is behind the normal bearer token — the controller
 proxies these server-side, so hls.js fetches same-origin (the prototype's separate GET-only
 scoped token is deferred). See [`../quirks/live-hls.md`](../quirks/live-hls.md).
 
 | Method | URL | Query params | Example request body | Example response body | Description |
 |---|---|---|---|---|---|
-| POST | `/api/live/start` | — | `{}` | `{ "started": true, "viewerCount": 1 }` | Idempotently begins broadcasting, in `live` mode or (off the recording encoder) in `record` mode; `409` in `standby`, which has no camera open. In `record`, also **`409 { "error": "phone is warm (thermal moderate): no live view while recording, stills only" }`** from thermal status `moderate` up, which also ends a stream already running ([`0016`](decisions/0016-live-off-the-recording-encoder.md)) - use `GET /api/camera/snapshot` instead. Phones on builds before this answer `409` in `record` too. `503 { "error": "camera still starting", "retryAfterMs": 2000 }` (plus a `Retry-After` header) while the camera is still arming — a cold front-facing camera can take several seconds; the caller should retry until it succeeds. `503 { "error": "live camera unavailable" }` (no `retryAfterMs`) is a hard failure — do not retry. `503 { "error": "phone is overheated; …" }` while the thermal guard has the camera shut down — do not retry until `/api/status` stops reporting `overheated`. |
+| POST | `/api/live/start` | `maxSize=<w>x<h>` *(optional viewer hint)* | `{}` | `{ "started": true, "viewerCount": 1 }` | Idempotently begins broadcasting, in `live` or `record` mode; `409` in `standby`, which has no camera open. A warm phone shrinks the live view rather than refusing it ([`0018`](decisions/0018-live-view-own-encoder.md)); only a phone streaming the recording itself (the fallback) answers **`409 { "error": "phone is warm (thermal moderate): no live view while recording, stills only" }`** in `record` from thermal status `moderate` up, which also ends a stream already running ([`0016`](decisions/0016-live-off-the-recording-encoder.md)) - use `GET /api/camera/snapshot` instead. Phones on builds before this answer `409` in `record` too. `503 { "error": "camera still starting", "retryAfterMs": 2000 }` (plus a `Retry-After` header) while the camera is still arming — a cold front-facing camera can take several seconds; the caller should retry until it succeeds. `503 { "error": "live camera unavailable" }` (no `retryAfterMs`) is a hard failure — do not retry. `503 { "error": "phone is overheated; …" }` while the thermal guard has the camera shut down — do not retry until `/api/status` stops reporting `overheated`. |
 | DELETE | `/api/live/stop` | — | — | `{ "stopped": true, "viewerCount": 0 }` | Explicit stop (usually unnecessary — 15s inactivity watchdog handles it). |
-| GET | `/live/live.m3u8` | `_HLS_msn=`, `_HLS_part=` *(both optional; LL-HLS blocking reload)* | — | *(text `application/vnd.apple.mpegurl`)* | Rolling LL-HLS playlist. With `_HLS_msn` (optionally `_HLS_part`), blocks up to ~4× the part target duration until that part/segment exists instead of returning immediately. `404` before broadcasting starts, `409` in `standby`. |
+| GET | `/live/live.m3u8` | `_HLS_msn=`, `_HLS_part=` *(both optional; LL-HLS blocking reload)*, `maxSize=<w>x<h>` *(optional viewer hint)* | — | *(text `application/vnd.apple.mpegurl`)* | Rolling LL-HLS playlist. With `_HLS_msn` (optionally `_HLS_part`), blocks up to ~4× the part target duration until that part/segment exists instead of returning immediately. `404` before broadcasting starts, `409` in `standby`. |
 | GET | `/live/live-<n>.ts` | — (a `Range: bytes=<start>-<end>` request header, not a query param, selects an in-progress part) | — | *(binary `video/mp2t`)* | A finalized segment: full body, `200`. Not yet finalized: with a `Range` header matching a byte range this segment's playlist entry advertised (`EXT-X-PART`/`EXT-X-PRELOAD-HINT`), `206` + `Content-Range` for whatever's been muxed so far, or `416` if that range isn't there yet. `404` once fully rolled out of the window. |
 
 ### Stills while recording

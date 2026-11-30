@@ -26,10 +26,10 @@ object EncoderBitrate {
     const val MIN_FPS = 5.0
     const val MAX_FPS = 30.0
 
-    fun forFrames(width: Int, height: Int, fps: Double): Int {
+    fun forFrames(width: Int, height: Int, fps: Double, max: Int = MAX): Int {
         val f = fps.coerceIn(MIN_FPS, MAX_FPS)
         val raw = width.toDouble() * height * f * BITS_PER_PIXEL
-        return ((raw / STEP).roundToInt() * STEP).coerceIn(MIN, MAX)
+        return ((raw / STEP).roundToInt() * STEP).coerceIn(MIN, max)
     }
 
     /** Whether [wanted] is far enough from [current] to be worth telling the encoder about. */
