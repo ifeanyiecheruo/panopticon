@@ -10,6 +10,7 @@ import {
   withWatched,
   pruneSelection,
   sameClips,
+  clipAfter,
 } from '../lib/clips';
 import { fmtDuration } from '../lib/format';
 import { DayGroupList, type ClickMods } from '../components/ClipTiles';
@@ -213,8 +214,7 @@ export function Gallery({ galleryFilter, onFilterChange }: GalleryProps) {
   const viewerKey = viewerKeyOf(selectedKeys, anchorKey);
   const viewerIdx = viewerKey ? orderedClips.findIndex((c) => clipKey(c) === viewerKey) : -1;
   const viewer = viewerIdx >= 0 ? orderedClips[viewerIdx] : null;
-  // orderedClips is newest-first, so forward-in-time is the lower index (see handleClipFinished).
-  const nextClip = viewerIdx > 0 ? orderedClips[viewerIdx - 1] : null;
+  const nextClip = viewer ? clipAfter(orderedClips, viewerIdx) : null;
   const days = groupByDay(orderedClips);
 
   const handleSelect = (key: string, mods: ClickMods) => {
@@ -237,18 +237,13 @@ export function Gallery({ galleryFilter, onFilterChange }: GalleryProps) {
 
   const handleClipFinished = () => {
     if (!viewer) return;
-    const idx = orderedClips.findIndex((c) => clipKey(c) === clipKey(viewer));
-    // orderedClips is newest-first (ListClips sorts DESC), so the next clip
-    // forward in time sits at a *lower* index, not idx + 1.
-    const next = idx > 0 ? orderedClips[idx - 1] : undefined;
-    if (next) {
-      const k = clipKey(next);
-      setAutoplay(true); // keep playing through the next clip
-      setSelectedKeys(new Set([k]));
-      setAnchorKey(k);
-    } else {
-      setAutoplay(false); // reached the end of the list — stop the play-through
-    }
+    const next = clipAfter(orderedClips, orderedClips.findIndex((c) => clipKey(c) === clipKey(viewer)));
+    // With a single clip there is no other to move to: the player loops it itself.
+    if (!next) return;
+    const k = clipKey(next);
+    setAutoplay(true); // keep playing through the next clip
+    setSelectedKeys(new Set([k]));
+    setAnchorKey(k);
   };
 
   const count = selectedKeys.size;
@@ -291,6 +286,7 @@ export function Gallery({ galleryFilter, onFilterChange }: GalleryProps) {
                 onFinished={handleClipFinished}
                 onStarted={handleStarted}
                 nextClip={nextClip}
+                loop={orderedClips.length === 1}
               />
               <div className="viewer-meta">
                 <div>
