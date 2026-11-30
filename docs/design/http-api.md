@@ -208,15 +208,25 @@ came from. An uncalibrated phone simply gets `hwZoomRatio: 1` and does it all in
 
 ### Viewing vs recording resolution
 
-`videoResolution` is what both RECORD and LIVE capture and encode at. `recordingResolution` is
-reported alongside it, read-only, and is always the same size.
+`videoResolution` is what the camera streams at, for RECORD and LIVE alike. `recordingResolution`
+is reported alongside it, read-only: what the encoder runs at, for recordings and the live view.
+It is `videoResolution`, or smaller when GL makes up part of the zoom by magnifying
+(`glResidual` > 1): that part is a plain upscale of `videoResolution / glResidual` stream pixels,
+so encoding above that spends encoder work - heat - on interpolated pixels. It is the smallest
+offered size at the same aspect ratio that still holds them, allowing 5% short (at 8.8x on the
+Pixel 7 Pro, 1.71x of it GL: `1792x1008` streamed, `1024x576` encoded). Only GL's part of the zoom
+counts; the camera's part costs no detail (below). The encoder moves to a new size by a pipeline
+rebuild once the zoom has held for 5s, between segments - never inside one - so after a zoom
+change `recordingResolution` can lead what is being encoded by a few seconds, or until the clip
+being written ends.
 
-RECORD used to reduce it for zoom (to `1024x576` at 4.2x on a Pixel 6), on the reasoning that
+RECORD used to reduce the *stream* for zoom (to `1024x576` at 4.2x on a Pixel 6), on the reasoning that
 digital zoom is a crop-and-upscale. That stopped holding once most of the zoom moved into the
 camera (`CONTROL_ZOOM_RATIO`): the ISP crops the sensor and reads the crop out at the *stream*
 size, so a smaller stream discarded real detail, and recordings came out visibly softer than the
 live preview (2026-09-29: ~640 real pixels across the view against ~2400). The recording bitrate
-is fixed, so full size costs encoder work, not storage.
+is fixed, so size costs encoder work, not storage. The stream stays at `videoResolution`; only the
+encoder is sized down.
 
 ### What is frozen while recording
 

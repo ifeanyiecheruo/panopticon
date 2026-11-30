@@ -2,6 +2,15 @@
 
 **Side:** phone (+ controller display) · **Size:** investigate first, then medium
 
+## Status
+
+**Partly done (2026-11-29):** the encoder is capped at the real pixels GL's part of the zoom leaves
+(`RecordingSizeSelection.encodeSize`; see `docs/design/http-api.md`, "Viewing vs recording
+resolution"). That is arithmetic, not measurement, but safe arithmetic: it never counts the
+camera's part of the zoom, which is what went wrong before, and the stream itself is never reduced.
+What this plan adds on top - measuring how much detail each hardware ratio and stream size really
+delivers - is still open.
+
 ## Goal
 
 Let the phone choose the cheapest stream/encode resolution that still delivers the sharpness a

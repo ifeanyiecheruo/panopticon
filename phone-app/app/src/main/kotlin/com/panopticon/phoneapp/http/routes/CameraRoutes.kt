@@ -357,7 +357,7 @@ private fun cameraStateResponse(
         cameraId = id,
         rotationDegrees = rotationDegrees,
         videoResolution = videoResolution,
-        recordingResolution = recordingResolutionFor(androidContext, id, videoResolution),
+        recordingResolution = recordingResolutionFor(androidContext, id, videoResolution, split.glResidual),
         manualControlEnabled = spec.manualControlEnabled,
         keys = spec.keys,
         hwZoomRatio = split.hwRatio,
@@ -377,18 +377,21 @@ private fun cameraStateResponse(
 }
 
 /**
- * What RECORD captures at, for reporting only - the pipeline makes the same call itself at
- * start-up via [RecordingSizeSelection.recordingSize]. Now always the viewing size; kept in the
- * response so the controller's contract doesn't change. Falls back to [videoResolution] when the
- * camera can't be queried.
+ * What the camera pipeline encodes at, for reporting only - the pipeline makes the same call
+ * itself ([RecordingSizeSelection.encodeSize]): the viewing size, or smaller when GL magnifies
+ * [glResidual] of the zoom and the view holds fewer real pixels than that. The pipeline moves to a
+ * new size a few seconds after a zoom change, between segments, so this can lead it briefly.
+ * Falls back to [videoResolution] when the camera can't be queried.
  */
 private fun recordingResolutionFor(
     androidContext: Context,
     id: String,
     videoResolution: String,
+    glResidual: Float,
 ): String {
     val cm = androidContext.getSystemService(CameraManager::class.java) ?: return videoResolution
-    val size = RecordingSizeSelection.recordModeSize(cm, id, videoResolution) ?: return videoResolution
+    val viewing = RecordingSizeSelection.recordModeSize(cm, id, videoResolution) ?: return videoResolution
+    val size = RecordingSizeSelection.encodeSize(viewing, glResidual, RecordingSizeSelection.offeredSizes(cm, id))
     return "${size.width}x${size.height}"
 }
 

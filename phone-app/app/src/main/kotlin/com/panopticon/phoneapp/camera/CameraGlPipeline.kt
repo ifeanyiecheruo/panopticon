@@ -76,6 +76,17 @@ private const val DEQUEUE_TIMEOUT_US = 10_000L
 private const val FIRST_OUTPUT_TIMEOUT_MS = 5_000L
 private const val OUTPUT_STALL_TIMEOUT_MS = 4_000L
 private const val SUPERVISE_POLL_MS = 200L
+
+/** How long the encode size the zoom calls for ([RecordingSizeSelection.encodeSize]) must differ
+ *  from the running one before the pipeline is rebuilt at it - past a zoom being adjusted, so one
+ *  change of mind is one rebuild. */
+private const val RESIZE_SETTLE_MS = 5_000L
+/** How often the supervisor checks that. */
+private const val RESIZE_CHECK_MS = 1_000L
+
+/** Thrown out of the supervisor to rebuild the pipeline at a new encode size: a planned restart,
+ *  not a fault. */
+private class ResizeRequested(message: String) : Exception(message)
 private const val READBACK_W = 160
 private const val READBACK_H = 120
 private const val ROLE = "record"
@@ -238,7 +249,17 @@ class CameraGlPipeline(
         Log.i(TAG, "recording ${if (enabled) "on" else "off"} (camera and encoder carry on)")
     }
 
+    // The size the camera streams at and everything sensor-side is keyed to: the viewing size,
+    // `videoResolution`. The encoder may run smaller - [encodeSize].
     private var recordingSize = Size(1280, 720)
+    /** What the encoder runs at: [recordingSize], or smaller when GL magnifies part of the zoom and
+     *  the view holds fewer real pixels than that - see [RecordingSizeSelection.encodeSize]. */
+    private var encodeSize = Size(1280, 720)
+    /** What [encodeSize] is chosen among this run - read once, it enumerates the codecs. */
+    private var offeredSizes: List<Size> = emptyList()
+    /** The (source, recording) sizes [texCropX]/[texCropY] were measured for on a first frame, so
+     *  a restart at the same sizes can size the encoder with them before its own first frame. */
+    private var texCropMeasuredFor: Pair<Size, Size>? = null
     // The camera → SurfaceTexture buffer size. When the sensor's native aspect
     // ratio differs from [recordingSize]'s, this is a sensor-aspect size (so the
     // HAL fills it without anamorphic squash) and the GL blit centre-crops it to
@@ -248,7 +269,7 @@ class CameraGlPipeline(
     private var texCropX = 1f
     private var texCropY = 1f
     // User-configured mounting-orientation correction (0/90/180/270), re-read on every pipeline
-    // (re)start in runLoop(). outputSize is recordingSize with width/height swapped for a 90/270
+    // (re)start in runLoop(). outputSize is encodeSize with width/height swapped for a 90/270
     // rotation - the actual encoder/segment dimensions once GlBlit's rotated quad is applied.
     private var rotationDegrees = 0
     private var outputSize = Size(1280, 720)
@@ -363,7 +384,9 @@ class CameraGlPipeline(
     private val ringDepthUs = (preRollMs + 2_000L) * 1000
     private var muxer: MediaMuxer? = null
     private var muxerTrack = -1
-    private var writing = false
+    /** A segment is open. Written on the drain thread; also read by the supervisor, which only
+     *  rebuilds the pipeline at a new size between segments. */
+    @Volatile private var writing = false
     private var segFile: File? = null
     /** The area of interest when [segFile] was opened, in output-frame coordinates (see
      *  [currentAoi]), published with it. */
@@ -488,10 +511,12 @@ class CameraGlPipeline(
                 recordingSize = pickRecordingSize()
                 sourceSize = pickSourceSize(recordingSize)
                 texCropFinalized = false
+                offeredSizes = sizingCameraId()?.let { RecordingSizeSelection.offeredSizes(cameraManager, it) }.orEmpty()
+                encodeSize = desiredEncodeSize(predictedTexCrop())
                 rotationDegrees = CameraFraming.normalizedRotation(appConfig.get().rotationDegrees)
-                outputSize = CameraFraming.rotatedOutputSize(recordingSize, rotationDegrees)
+                outputSize = CameraFraming.rotatedOutputSize(encodeSize, rotationDegrees)
                 liveTap.outputSizeChanged(outputSize.width, outputSize.height)
-                health.gauge("recordingSize", "${recordingSize.width}x${recordingSize.height}")
+                health.gauge("recordingSize", "${encodeSize.width}x${encodeSize.height}")
                 health.gauge("sourceSize", "${sourceSize.width}x${sourceSize.height}")
                 health.gauge("outputSize", "${outputSize.width}x${outputSize.height}")
                 health.gauge("rotationDegrees", rotationDegrees)
@@ -502,6 +527,12 @@ class CameraGlPipeline(
                 onHealthChanged(true)
                 attempt = 0
                 superviseUntilError()
+            } catch (e: ResizeRequested) {
+                // Planned: straight back up at the new size, no back-off, not counted as a fault.
+                Log.i(TAG, "rebuilding: ${e.message}")
+                health.runEnded("resize", e.message ?: "")
+                runCatching { teardown() }
+                analyzer.reset()
             } catch (e: Exception) {
                 val reason = classifyFailure(e)
                 Log.e(TAG, "pipeline error (attempt ${attempt + 1}, reason=$reason)", e)
@@ -654,10 +685,32 @@ class CameraGlPipeline(
     private suspend fun superviseUntilError() {
         val upAt = SystemClock.elapsedRealtime()
         var nextThermalSampleMs = 0L
+        var nextResizeCheckMs = 0L
+        var resizeWantedSinceMs = 0L
         while (running) {
             fatal.get()?.let { throw IllegalStateException(it) }
             val out = lastOutputMs.get()
             val now = SystemClock.elapsedRealtime()
+            // The encode size follows the zoom: a change in the GL part of it changes how many
+            // real pixels the view holds. Applied by a rebuild once the new size has held for a
+            // while (a zoom being adjusted is one rebuild, not one per step), and only between
+            // segments, so a clip never mixes sizes and no footage is cut short.
+            if (texCropFinalized && now >= nextResizeCheckMs) {
+                nextResizeCheckMs = now + RESIZE_CHECK_MS
+                val crop = texCropX to texCropY
+                val want = desiredEncodeSize(crop)
+                if (want == encodeSize) {
+                    resizeWantedSinceMs = 0L
+                } else {
+                    if (resizeWantedSinceMs == 0L) resizeWantedSinceMs = now
+                    if (now - resizeWantedSinceMs >= RESIZE_SETTLE_MS && !writing) {
+                        throw ResizeRequested(
+                            "encode ${encodeSize.width}x${encodeSize.height} -> ${want.width}x${want.height}" +
+                                " (GL magnifies ${"%.2f".format(Locale.US, glResidualFor(crop))}x)",
+                        )
+                    }
+                }
+            }
             // A slow thermal time series across the whole run, recording or not. This is what
             // turns "the pipeline dies more often at 4K" into either "because it is cooking" or
             // "and the device is stone cold, so look elsewhere" - and it has to cover the quiet
@@ -791,6 +844,7 @@ class CameraGlPipeline(
         if (!texCropFinalized) {
             val (cropX, cropY) = CameraFraming.correctedTexCrop(sourceSize, recordingSize, stMatrix)
             texCropX = cropX; texCropY = cropY
+            texCropMeasuredFor = sourceSize to recordingSize
             texCropFinalized = true
             Log.i(TAG, "texCrop for this camera's transform: $cropX,$cropY")
             health.gauge("texCrop", "$cropX,$cropY")
@@ -1563,14 +1617,33 @@ class CameraGlPipeline(
         return physId ?: logicalId
     }
 
-    /** The size to capture and encode at: the viewing size, as LIVE uses - see
-     *  [RecordingSizeSelection.recordingSize] for why it is no longer reduced for zoom. */
+    /** The size to stream at: the viewing size - see [RecordingSizeSelection.recordingSize] for why
+     *  it is never reduced for zoom. The encoder may run smaller ([encodeSize]). */
     private fun pickRecordingSize(): Size {
         val id = sizingCameraId() ?: return Size(1280, 720)
         val size = RecordingSizeSelection.recordingSize(cameraManager, id, appConfig.get().videoResolution)
         health.gauge("viewingSize", "${size.width}x${size.height}")
         return size
     }
+
+    /** The aspect trim to size the encoder with before this run's first frame measures it: the
+     *  last run's, when it was at the same sizes, else the trim for a camera that doesn't swap
+     *  axes. A wrong guess (a camera that does) is put right by a rebuild once frames flow. */
+    private fun predictedTexCrop(): Pair<Float, Float> =
+        if (texCropMeasuredFor == sourceSize to recordingSize) texCropX to texCropY
+        else CameraFraming.computeTexCrop(sourceSize.width, sourceSize.height, recordingSize.width, recordingSize.height)
+
+    /** How much of the current zoom GL makes up by magnifying, given the aspect trim [texCrop]. */
+    private fun glResidualFor(texCrop: Pair<Float, Float>): Float = ZoomGeometry.split(
+        viewSensor = ZoomGeometry.viewToSensor(zoomView() ?: ZoomGeometry.FULL, texCrop.first, texCrop.second),
+        lut = zoomLut.entries,
+        texCropX = texCrop.first,
+        texCropY = texCrop.second,
+    ).glResidual
+
+    /** The size to encode the current zoom at - see [RecordingSizeSelection.encodeSize]. */
+    private fun desiredEncodeSize(texCrop: Pair<Float, Float>): Size =
+        RecordingSizeSelection.encodeSize(recordingSize, glResidualFor(texCrop), offeredSizes)
 
     /** The camera → SurfaceTexture buffer size for [target]'s aspect ratio - see
      *  [CameraFraming.pickSourceSize]. */
