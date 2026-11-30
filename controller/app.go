@@ -514,7 +514,15 @@ type LivePreviewResult struct {
 // predates that, or one too warm to spare it - the answer is Outcome
 // "recording", and the caller falls back to stills. Otherwise the phone is
 // moved into live mode first.
-func (a *App) StartLivePreview(phoneID string) LivePreviewResult {
+//
+// maxSize is the player's display box, "<w>x<h>" in physical pixels ("" for
+// none), passed to the phone so its live encoder opens at the size this viewer
+// needs (docs/design/decisions/0018-live-view-own-encoder.md). A malformed one
+// is dropped.
+func (a *App) StartLivePreview(phoneID string, maxSize string) LivePreviewResult {
+	if !viewerMaxSizePattern.MatchString(maxSize) {
+		maxSize = ""
+	}
 	phone, err := a.store.GetPhone(phoneID)
 	if err != nil {
 		return LivePreviewResult{Outcome: "other", Message: err.Error()}
@@ -532,7 +540,7 @@ func (a *App) StartLivePreview(phoneID string) LivePreviewResult {
 		return LivePreviewResult{Outcome: "overheated", Message: overheatedMessage}
 	}
 	if status.Mode == "record" {
-		return a.startLiveWhileRecording(phoneID, client)
+		return a.startLiveWhileRecording(phoneID, client, maxSize)
 	}
 
 	priorMode := status.Mode // "standby" or already "live"
@@ -547,7 +555,7 @@ func (a *App) StartLivePreview(phoneID string) LivePreviewResult {
 	// A cold front-facing camera can take several seconds to arm; the phone
 	// answers 503 + retryAfterMs while it does. Keep retrying for ~20s before
 	// giving up so the caller doesn't see a spurious "live camera unavailable".
-	if _, err := client.LiveStartAwaitReady(a.ctxOrBackground(), 20*time.Second); err != nil {
+	if _, err := client.LiveStartAwaitReady(a.ctxOrBackground(), 20*time.Second, maxSize); err != nil {
 		if errors.Is(err, phoneapi.ErrUnreachable) {
 			return LivePreviewResult{Outcome: "unreachable", Message: "Could not reach the phone."}
 		}
@@ -564,13 +572,13 @@ func (a *App) StartLivePreview(phoneID string) LivePreviewResult {
 // startLiveWhileRecording is StartLivePreview for a phone in record mode: ask
 // it to broadcast off its recording encoder, with no mode change. A 409 is the
 // phone declining - an older build, or warm - and comes back as "recording".
-func (a *App) startLiveWhileRecording(phoneID string, client *phoneapi.Client) LivePreviewResult {
+func (a *App) startLiveWhileRecording(phoneID string, client *phoneapi.Client, maxSize string) LivePreviewResult {
 	// No mode to restore when this stops: StopLivePreview only stops the stream.
 	a.liveMu.Lock()
 	delete(a.livePriorMode, phoneID)
 	a.liveMu.Unlock()
 
-	if _, err := client.LiveStartAwaitReady(a.ctxOrBackground(), 20*time.Second); err != nil {
+	if _, err := client.LiveStartAwaitReady(a.ctxOrBackground(), 20*time.Second, maxSize); err != nil {
 		var httpErr *phoneapi.HTTPError
 		switch {
 		case errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusConflict:

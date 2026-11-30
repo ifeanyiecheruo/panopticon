@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -52,7 +53,7 @@ func liveProxyHandler(store *dbstore.Store) http.Handler {
 		switch {
 		case file == "live.m3u8":
 			msn, part := parseHlsReloadParams(r.URL.Query())
-			body, err := client.LivePlaylist(r.Context(), msn, part)
+			body, err := client.LivePlaylist(r.Context(), msn, part, viewerMaxSize(r.URL.Query()))
 			if err != nil {
 				writeProxyError(w, err)
 				return
@@ -120,4 +121,19 @@ func writeProxyError(w http.ResponseWriter, err error) {
 	default:
 		http.Error(w, "live proxy error", http.StatusBadGateway)
 	}
+}
+
+// viewerMaxSizePattern is a `maxSize` hint: "<w>x<h>".
+var viewerMaxSizePattern = regexp.MustCompile(`^\d{1,5}x\d{1,5}$`)
+
+// viewerMaxSize is the player's `maxSize` hint - its display box in physical
+// pixels - to pass on to the phone, which sizes the live view to its smallest
+// viewer (docs/design/decisions/0018-live-view-own-encoder.md). "" if absent
+// or malformed: no preference.
+func viewerMaxSize(q url.Values) string {
+	v := q.Get("maxSize")
+	if !viewerMaxSizePattern.MatchString(v) {
+		return ""
+	}
+	return v
 }

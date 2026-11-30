@@ -110,8 +110,8 @@ export function StartCalibration(arg1) {
   return window['go']['main']['App']['StartCalibration'](arg1);
 }
 
-export function StartLivePreview(arg1) {
-  return window['go']['main']['App']['StartLivePreview'](arg1);
+export function StartLivePreview(arg1, arg2) {
+  return window['go']['main']['App']['StartLivePreview'](arg1, arg2);
 }
 
 export function StopLivePreview(arg1) {

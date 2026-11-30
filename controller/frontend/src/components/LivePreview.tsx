@@ -62,6 +62,25 @@ const HLS_CONFIG = {
   fragLoadingRetryDelay: 500,
 };
 
+/** No limit on a box edge, as far as the phone's `maxSize` parsing goes. */
+const UNBOUNDED_EDGE = 16384;
+
+/** The player's box on screen in physical pixels, "<w>x<h>" - the `maxSize` hint - or null while
+ *  nothing around it has a layout (not mounted). Playing, it is the video's own box. Before that
+ *  the video is hidden (0 wide) and, once shown, full width with automatic height, so only a
+ *  width is known: the nearest laid-out container's, with the height left open - "fill this
+ *  width". */
+function viewerMaxSize(video: HTMLVideoElement | null): string | null {
+  if (!video) return null;
+  const dpr = window.devicePixelRatio || 1;
+  if (video.videoWidth && video.clientWidth >= 16 && video.clientHeight >= 16) {
+    return `${Math.round(video.clientWidth * dpr)}x${Math.round(video.clientHeight * dpr)}`;
+  }
+  let el: HTMLElement | null = video;
+  while (el && el.clientWidth < 16) el = el.parentElement;
+  return el ? `${Math.round(el.clientWidth * dpr)}x${UNBOUNDED_EDGE}` : null;
+}
+
 export interface LiveController {
   state: LiveState;
   playing: boolean;
@@ -170,7 +189,18 @@ export function useLivePreview(phoneId: string): LiveController {
       }
       retriesRef.current = 0;
       playingRef.current = false;
-      const hls = new Hls(HLS_CONFIG);
+      const hls = new Hls({
+        ...HLS_CONFIG,
+        // Every playlist request tells the phone how big this player is on screen, so it encodes
+        // the live view no larger than its smallest viewer needs (decision 0018). Read fresh each
+        // time, so a resized window follows; the phone drops a hint nobody repeats for 15s.
+        xhrSetup: (xhr: XMLHttpRequest, url: string) => {
+          const hint = viewerMaxSize(videoRef.current);
+          if (hint && url.includes('live.m3u8')) {
+            xhr.open('GET', url + (url.includes('?') ? '&' : '?') + 'maxSize=' + hint, true);
+          }
+        },
+      });
       hlsRef.current = hls;
 
       hls.on(Hls.Events.ERROR, (_evt: unknown, data: any) => {
@@ -261,7 +291,7 @@ export function useLivePreview(phoneId: string): LiveController {
     setState({ kind: 'starting' });
     let res;
     try {
-      res = await StartLivePreview(phoneId);
+      res = await StartLivePreview(phoneId, viewerMaxSize(videoRef.current) ?? '');
     } catch (err) {
       if (genRef.current === gen) setState({ kind: 'error', message: String(err) });
       return;
@@ -318,7 +348,7 @@ export function useLivePreview(phoneId: string): LiveController {
     for (let i = 0; i < REATTACH_TRIES; i++) {
       let res;
       try {
-        res = await StartLivePreview(phoneId);
+        res = await StartLivePreview(phoneId, viewerMaxSize(videoRef.current) ?? '');
       } catch (err) {
         if (genRef.current !== gen) return;
         if (i === REATTACH_TRIES - 1) {
