@@ -134,6 +134,9 @@ Segment entry: `{filename, createdAtMs, durationMs, endMs, sizeBytes, width, hei
   while recording from thermal `moderate`, where viewers fall back to stills. `setRecording(false)`
   is LIVE mode: nothing written, everything else running, so record ⇄ live never reopens the
   camera.
+- **Bitrate follows what is encoded** — `EncoderBitrate`: size times the camera's measured frame
+  rate at the old flat 4Mbit/s's density at 1792x1008, 0.75-4Mbit/s; the frame-rate half changes
+  live, every 5s.
 - **Continuous encoder + motion-gated muxer + pre-roll ring** —
   [`0004`](../decisions/0004-recording-pipeline.md): keeps rotation gapless and lets a
   segment start *before* motion.

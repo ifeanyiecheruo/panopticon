@@ -70,7 +70,9 @@ import com.panopticon.phoneapp.calibration.RectNorm
 
 private const val TAG = "CameraGlPipeline"
 private const val EGL_RECORDABLE_ANDROID = 0x3142
-private const val ENCODER_BIT_RATE = 4_000_000
+/** How often the encoder's bitrate is matched to the frame rate the camera is delivering
+ *  ([EncoderBitrate]) - the frames counted over this window are the rate. */
+private const val BITRATE_CHECK_MS = 5_000L
 private const val I_FRAME_INTERVAL_SEC = 1
 private const val DEQUEUE_TIMEOUT_US = 10_000L
 private const val FIRST_OUTPUT_TIMEOUT_MS = 5_000L
@@ -374,6 +376,8 @@ class CameraGlPipeline(
 
     // encoder
     private var encoder: MediaCodec? = null
+    /** What the encoder was last told to spend - [EncoderBitrate]. Supervisor and setup only. */
+    private var encoderBitRate = EncoderBitrate.MAX
     private var encoderInputSurface: Surface? = null
     @Volatile private var trackFormat: MediaFormat? = null
 
@@ -687,10 +691,32 @@ class CameraGlPipeline(
         var nextThermalSampleMs = 0L
         var nextResizeCheckMs = 0L
         var resizeWantedSinceMs = 0L
+        var bitrateWindowStartMs = upAt
+        var bitrateWindowFrames = framesThisRun.get()
         while (running) {
             fatal.get()?.let { throw IllegalStateException(it) }
             val out = lastOutputMs.get()
             val now = SystemClock.elapsedRealtime()
+            // The bitrate follows the frame rate the camera is actually delivering - low light
+            // stretches exposure and drops it - so bits per frame hold steady. A live change
+            // (no rebuild); the size half of it is set when the encoder is built.
+            if (now - bitrateWindowStartMs >= BITRATE_CHECK_MS) {
+                val frames = framesThisRun.get()
+                val fps = (frames - bitrateWindowFrames) * 1000.0 / (now - bitrateWindowStartMs)
+                bitrateWindowStartMs = now
+                bitrateWindowFrames = frames
+                val want = EncoderBitrate.forFrames(outputSize.width, outputSize.height, fps)
+                if (out != 0L && EncoderBitrate.worthChanging(encoderBitRate, want)) {
+                    val applied = runCatching {
+                        encoder?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, want) })
+                    }.isSuccess
+                    if (applied) {
+                        health.event("bitRateChanged", "$encoderBitRate -> $want (${"%.1f".format(Locale.US, fps)}fps)")
+                        encoderBitRate = want
+                        health.gauge("encoder.bitRate", want)
+                    }
+                }
+            }
             // The encode size follows the zoom: a change in the GL part of it changes how many
             // real pixels the view holds. Applied by a rebuild once the new size has held for a
             // while (a zoom being adjusted is one rebuild, not one per step), and only between
@@ -765,9 +791,12 @@ class CameraGlPipeline(
     }
 
     private fun createEncoder() {
+        // Sized for 30fps to start; superviseUntilError follows the rate the camera really delivers.
+        encoderBitRate = EncoderBitrate.forFrames(outputSize.width, outputSize.height, 30.0)
+        health.gauge("encoder.bitRate", encoderBitRate)
         val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outputSize.width, outputSize.height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, ENCODER_BIT_RATE)
+            setInteger(MediaFormat.KEY_BIT_RATE, encoderBitRate)
             setInteger(MediaFormat.KEY_FRAME_RATE, 30)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_SEC)
         }

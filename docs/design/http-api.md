@@ -224,9 +224,16 @@ RECORD used to reduce the *stream* for zoom (to `1024x576` at 4.2x on a Pixel 6)
 digital zoom is a crop-and-upscale. That stopped holding once most of the zoom moved into the
 camera (`CONTROL_ZOOM_RATIO`): the ISP crops the sensor and reads the crop out at the *stream*
 size, so a smaller stream discarded real detail, and recordings came out visibly softer than the
-live preview (2026-09-29: ~640 real pixels across the view against ~2400). The recording bitrate
-is fixed, so size costs encoder work, not storage. The stream stays at `videoResolution`; only the
-encoder is sized down.
+live preview (2026-09-29: ~640 real pixels across the view against ~2400). The stream stays at
+`videoResolution`; only the encoder is sized down.
+
+The bitrate follows what the encoder is fed: `recordingResolution` times the frame rate the camera
+is actually delivering, at the bits per pixel the old flat 4Mbit/s gave `1792x1008` at 30fps,
+between 0.75 and 4Mbit/s (`1024x576` at 30fps is 1.3Mbit/s). The size half is set when the encoder
+is built; the frame-rate half is re-checked every 5s and changed live, without a rebuild, when it
+is off by more than 15% - low light stretching exposure is the usual cause. Recordings and a live
+view carry the same rate, so it sets a live viewer's Wi-Fi load too. The phone's camera health
+shows it as the `encoder.bitRate` gauge, with a `bitRateChanged` event for each live change.
 
 ### What is frozen while recording
 

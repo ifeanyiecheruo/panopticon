@@ -36,8 +36,8 @@ internal object RecordingSizeSelection {
      * which the ISP crops from the full sensor and reads out at the *stream* size, so a smaller
      * stream threw away real detail before GL's residual crop magnified what was left. At 2.7x
      * hardware + 1.6x GL that left ~640 real pixels across a recording against ~2400 in the live
-     * preview (2026-09-29) - visibly soft clips beside a sharp preview. The bitrate is fixed
-     * (see CameraGlPipeline's ENCODER_BIT_RATE), so full size costs encoder work, not storage.
+     * preview (2026-09-29) - visibly soft clips beside a sharp preview. The bitrate follows the
+     * encode size ([EncoderBitrate]), never the stream size, so the stream costs camera work only.
      *
      * Falls back to 1280x720 when the camera/codec can't be queried.
      */
