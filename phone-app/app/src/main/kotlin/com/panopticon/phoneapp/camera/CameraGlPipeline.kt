@@ -41,12 +41,16 @@ import com.panopticon.phoneapp.state.ThermalReader
 import com.panopticon.phoneapp.state.ThermalStatus
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.CopyOnWriteArrayList
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -66,12 +70,25 @@ import com.panopticon.phoneapp.calibration.RectNorm
 
 private const val TAG = "CameraGlPipeline"
 private const val EGL_RECORDABLE_ANDROID = 0x3142
-private const val ENCODER_BIT_RATE = 4_000_000
+/** How often the encoder's bitrate is matched to the frame rate the camera is delivering
+ *  ([EncoderBitrate]) - the frames counted over this window are the rate. */
+private const val BITRATE_CHECK_MS = 5_000L
 private const val I_FRAME_INTERVAL_SEC = 1
 private const val DEQUEUE_TIMEOUT_US = 10_000L
 private const val FIRST_OUTPUT_TIMEOUT_MS = 5_000L
 private const val OUTPUT_STALL_TIMEOUT_MS = 4_000L
 private const val SUPERVISE_POLL_MS = 200L
+
+/** How long the encode size the zoom calls for ([RecordingSizeSelection.encodeSize]) must differ
+ *  from the running one before the pipeline is rebuilt at it - past a zoom being adjusted, so one
+ *  change of mind is one rebuild. */
+private const val RESIZE_SETTLE_MS = 5_000L
+/** How often the supervisor checks that. */
+private const val RESIZE_CHECK_MS = 1_000L
+
+/** Thrown out of the supervisor to rebuild the pipeline at a new encode size: a planned restart,
+ *  not a fault. */
+private class ResizeRequested(message: String) : Exception(message)
 private const val READBACK_W = 160
 private const val READBACK_H = 120
 private const val ROLE = "record"
@@ -85,6 +102,30 @@ private const val LIVE_WHILE_RECORDING_MAX_SEVERITY = 2
  *  two thirds of a second at 30fps, which is enough for auto-exposure and white balance to settle
  *  on both test devices. */
 private const val PIPELINE_SETTLE_RESULTS = 20L
+
+/** Every how many capture results [CameraGlPipeline.captureReport] is refreshed: a few times a
+ *  second at 30fps, which is as fresh as anyone polling it over HTTP can tell. */
+private const val CAPTURE_REPORT_EVERY = 5L
+
+/** How long a tuning step waits for its request to show up in a result before going on anyway. */
+private const val APPLY_TIMEOUT_MS = 1_500L
+/** How long auto is given to react to being handed control back, then to converge. */
+private const val AUTO_REACT_MS = 600L
+private const val CONVERGE_TIMEOUT_MS = 4_000L
+/** A frame for the tuner normally comes within one frame interval; this bounds a stalled camera. */
+private const val FRAME_TIMEOUT_MS = 3_000L
+private val AE_SETTLED = setOf(
+    CaptureResult.CONTROL_AE_STATE_CONVERGED,
+    CaptureResult.CONTROL_AE_STATE_LOCKED,
+    CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED,
+)
+private val AF_SETTLED = setOf(
+    CaptureResult.CONTROL_AF_STATE_INACTIVE,
+    CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED,
+    CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED,
+    CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED,
+    CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED,
+)
 
 /** How often to sample thermal state across a run. Slow on purpose: the effect being chased
  *  builds over minutes, and PowerManager rate-limits the headroom read to once a second. */
@@ -210,7 +251,17 @@ class CameraGlPipeline(
         Log.i(TAG, "recording ${if (enabled) "on" else "off"} (camera and encoder carry on)")
     }
 
+    // The size the camera streams at and everything sensor-side is keyed to: the viewing size,
+    // `videoResolution`. The encoder may run smaller - [encodeSize].
     private var recordingSize = Size(1280, 720)
+    /** What the encoder runs at: [recordingSize], or smaller when GL magnifies part of the zoom and
+     *  the view holds fewer real pixels than that - see [RecordingSizeSelection.encodeSize]. */
+    private var encodeSize = Size(1280, 720)
+    /** What [encodeSize] is chosen among this run - read once, it enumerates the codecs. */
+    private var offeredSizes: List<Size> = emptyList()
+    /** The (source, recording) sizes [texCropX]/[texCropY] were measured for on a first frame, so
+     *  a restart at the same sizes can size the encoder with them before its own first frame. */
+    private var texCropMeasuredFor: Pair<Size, Size>? = null
     // The camera → SurfaceTexture buffer size. When the sensor's native aspect
     // ratio differs from [recordingSize]'s, this is a sensor-aspect size (so the
     // HAL fills it without anamorphic squash) and the GL blit centre-crops it to
@@ -220,7 +271,7 @@ class CameraGlPipeline(
     private var texCropX = 1f
     private var texCropY = 1f
     // User-configured mounting-orientation correction (0/90/180/270), re-read on every pipeline
-    // (re)start in runLoop(). outputSize is recordingSize with width/height swapped for a 90/270
+    // (re)start in runLoop(). outputSize is encodeSize with width/height swapped for a 90/270
     // rotation - the actual encoder/segment dimensions once GlBlit's rotated quad is applied.
     private var rotationDegrees = 0
     private var outputSize = Size(1280, 720)
@@ -257,6 +308,25 @@ class CameraGlPipeline(
     private val motionReadback = MotionReadback(READBACK_W, READBACK_H, ::analyseFrame)
     /** Stills for a controller watching while this records - pull-only, see [requestSnapshot]. */
     private val snapshots = SnapshotReadback(jpegQuality = { appConfig.get().snapshotJpegQuality })
+
+    // ---- auto's fine-tuning for an explicit area of interest (AutoAreaTuner) ----
+
+    /** What auto holds instead of metering / autofocus for the explicit area; null = neither. */
+    @Volatile private var autoOverride: AutoOverride? = null
+    /** Tags every repeating request, so a capture result says which request it came from. */
+    private val requestGeneration = AtomicLong(0)
+    /** The sensor timestamp of the latest capture result. */
+    private val lastResultTimestampNs = AtomicLong(0)
+
+    private class ResultWaiter(
+        val minGeneration: Long,
+        val accepts: (TotalCaptureResult) -> Boolean,
+        val done: CompletableDeferred<Long>,
+    )
+    private val resultWaiters = CopyOnWriteArrayList<ResultWaiter>()
+    private val areaReadback = AreaReadback()
+    private val tunerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val tuner = AutoAreaTuner(TunerHooks(), tunerScope)
 
     /**
      * Live video while recording, off the recording encoder's own output - see [LiveTap]. Idle
@@ -306,6 +376,8 @@ class CameraGlPipeline(
 
     // encoder
     private var encoder: MediaCodec? = null
+    /** What the encoder was last told to spend - [EncoderBitrate]. Supervisor and setup only. */
+    private var encoderBitRate = EncoderBitrate.MAX
     private var encoderInputSurface: Surface? = null
     @Volatile private var trackFormat: MediaFormat? = null
 
@@ -316,7 +388,9 @@ class CameraGlPipeline(
     private val ringDepthUs = (preRollMs + 2_000L) * 1000
     private var muxer: MediaMuxer? = null
     private var muxerTrack = -1
-    private var writing = false
+    /** A segment is open. Written on the drain thread; also read by the supervisor, which only
+     *  rebuilds the pipeline at a new size between segments. */
+    @Volatile private var writing = false
     private var segFile: File? = null
     /** The area of interest when [segFile] was opened, in output-frame coordinates (see
      *  [currentAoi]), published with it. */
@@ -345,6 +419,8 @@ class CameraGlPipeline(
     private val lastCaptureResultMs = AtomicLong(0)
     private val framesThisRun = AtomicLong(0)
     private val captureResultsThisRun = AtomicLong(0)
+    /** What the camera last said it was doing - see [captureReport]. */
+    @Volatile private var lastCaptureReport: CaptureReport? = null
     private val encodedThisRun = AtomicLong(0)
     private val runFirstFrameMs = AtomicLong(0)
     /** Buffers the camera could not deliver during this run - the counter that tracks the
@@ -380,6 +456,7 @@ class CameraGlPipeline(
 
     fun stop() {
         running = false
+        tuner.stop()
         runLoopJob?.cancel()
         scope.launch { teardown() }
     }
@@ -391,6 +468,8 @@ class CameraGlPipeline(
         workExecutor.shutdown()
         motionReadback.shutdown()
         snapshots.shutdown()
+        areaReadback.shutdown()
+        tunerScope.cancel()
     }
 
     /**
@@ -400,6 +479,16 @@ class CameraGlPipeline(
      */
     internal fun requestSnapshot(maxAgeMs: Long): CompletableDeferred<SnapshotReadback.Snapshot>? =
         if (running) snapshots.request(maxAgeMs) else null
+
+    /** The exposure and focus the camera is actually using, from a recent capture result: under
+     *  auto, what the HAL chose. Null until the first result of a run. */
+    fun captureReport(): CaptureReport? = lastCaptureReport
+
+    /** Where auto's fine-tuning for the explicit area stands; null without one. */
+    fun autoTuningStatus(): AutoTuningStatus? = tuner.status
+
+    /** Fine-tune the explicit area again now. False when there is none. */
+    fun retuneArea(): Boolean = tuner.retune()
 
     /** The output-aspect trim this run renders with, once the first frame has fixed it; for
      *  mapping a rect drawn over the live view or a still back to the sensor. */
@@ -426,10 +515,12 @@ class CameraGlPipeline(
                 recordingSize = pickRecordingSize()
                 sourceSize = pickSourceSize(recordingSize)
                 texCropFinalized = false
+                offeredSizes = sizingCameraId()?.let { RecordingSizeSelection.offeredSizes(cameraManager, it) }.orEmpty()
+                encodeSize = desiredEncodeSize(predictedTexCrop())
                 rotationDegrees = CameraFraming.normalizedRotation(appConfig.get().rotationDegrees)
-                outputSize = CameraFraming.rotatedOutputSize(recordingSize, rotationDegrees)
+                outputSize = CameraFraming.rotatedOutputSize(encodeSize, rotationDegrees)
                 liveTap.outputSizeChanged(outputSize.width, outputSize.height)
-                health.gauge("recordingSize", "${recordingSize.width}x${recordingSize.height}")
+                health.gauge("recordingSize", "${encodeSize.width}x${encodeSize.height}")
                 health.gauge("sourceSize", "${sourceSize.width}x${sourceSize.height}")
                 health.gauge("outputSize", "${outputSize.width}x${outputSize.height}")
                 health.gauge("rotationDegrees", rotationDegrees)
@@ -440,6 +531,12 @@ class CameraGlPipeline(
                 onHealthChanged(true)
                 attempt = 0
                 superviseUntilError()
+            } catch (e: ResizeRequested) {
+                // Planned: straight back up at the new size, no back-off, not counted as a fault.
+                Log.i(TAG, "rebuilding: ${e.message}")
+                health.runEnded("resize", e.message ?: "")
+                runCatching { teardown() }
+                analyzer.reset()
             } catch (e: Exception) {
                 val reason = classifyFailure(e)
                 Log.e(TAG, "pipeline error (attempt ${attempt + 1}, reason=$reason)", e)
@@ -592,10 +689,54 @@ class CameraGlPipeline(
     private suspend fun superviseUntilError() {
         val upAt = SystemClock.elapsedRealtime()
         var nextThermalSampleMs = 0L
+        var nextResizeCheckMs = 0L
+        var resizeWantedSinceMs = 0L
+        var bitrateWindowStartMs = upAt
+        var bitrateWindowFrames = framesThisRun.get()
         while (running) {
             fatal.get()?.let { throw IllegalStateException(it) }
             val out = lastOutputMs.get()
             val now = SystemClock.elapsedRealtime()
+            // The bitrate follows the frame rate the camera is actually delivering - low light
+            // stretches exposure and drops it - so bits per frame hold steady. A live change
+            // (no rebuild); the size half of it is set when the encoder is built.
+            if (now - bitrateWindowStartMs >= BITRATE_CHECK_MS) {
+                val frames = framesThisRun.get()
+                val fps = (frames - bitrateWindowFrames) * 1000.0 / (now - bitrateWindowStartMs)
+                bitrateWindowStartMs = now
+                bitrateWindowFrames = frames
+                val want = EncoderBitrate.forFrames(outputSize.width, outputSize.height, fps)
+                if (out != 0L && EncoderBitrate.worthChanging(encoderBitRate, want)) {
+                    val applied = runCatching {
+                        encoder?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, want) })
+                    }.isSuccess
+                    if (applied) {
+                        health.event("bitRateChanged", "$encoderBitRate -> $want (${"%.1f".format(Locale.US, fps)}fps)")
+                        encoderBitRate = want
+                        health.gauge("encoder.bitRate", want)
+                    }
+                }
+            }
+            // The encode size follows the zoom: a change in the GL part of it changes how many
+            // real pixels the view holds. Applied by a rebuild once the new size has held for a
+            // while (a zoom being adjusted is one rebuild, not one per step), and only between
+            // segments, so a clip never mixes sizes and no footage is cut short.
+            if (texCropFinalized && now >= nextResizeCheckMs) {
+                nextResizeCheckMs = now + RESIZE_CHECK_MS
+                val crop = texCropX to texCropY
+                val want = desiredEncodeSize(crop)
+                if (want == encodeSize) {
+                    resizeWantedSinceMs = 0L
+                } else {
+                    if (resizeWantedSinceMs == 0L) resizeWantedSinceMs = now
+                    if (now - resizeWantedSinceMs >= RESIZE_SETTLE_MS && !writing) {
+                        throw ResizeRequested(
+                            "encode ${encodeSize.width}x${encodeSize.height} -> ${want.width}x${want.height}" +
+                                " (GL magnifies ${"%.2f".format(Locale.US, glResidualFor(crop))}x)",
+                        )
+                    }
+                }
+            }
             // A slow thermal time series across the whole run, recording or not. This is what
             // turns "the pipeline dies more often at 4K" into either "because it is cooking" or
             // "and the device is stone cold, so look elsewhere" - and it has to cover the quiet
@@ -650,9 +791,12 @@ class CameraGlPipeline(
     }
 
     private fun createEncoder() {
+        // Sized for 30fps to start; superviseUntilError follows the rate the camera really delivers.
+        encoderBitRate = EncoderBitrate.forFrames(outputSize.width, outputSize.height, 30.0)
+        health.gauge("encoder.bitRate", encoderBitRate)
         val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outputSize.width, outputSize.height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, ENCODER_BIT_RATE)
+            setInteger(MediaFormat.KEY_BIT_RATE, encoderBitRate)
             setInteger(MediaFormat.KEY_FRAME_RATE, 30)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_SEC)
         }
@@ -729,6 +873,7 @@ class CameraGlPipeline(
         if (!texCropFinalized) {
             val (cropX, cropY) = CameraFraming.correctedTexCrop(sourceSize, recordingSize, stMatrix)
             texCropX = cropX; texCropY = cropY
+            texCropMeasuredFor = sourceSize to recordingSize
             texCropFinalized = true
             Log.i(TAG, "texCrop for this camera's transform: $cropX,$cropY")
             health.gauge("texCrop", "$cropX,$cropY")
@@ -764,6 +909,7 @@ class CameraGlPipeline(
             snapshots.captureIfRequested(
                 oesTexId, stMatrix, u, it, outputSize.width, outputSize.height, System.currentTimeMillis(),
             )
+            areaReadback.captureIfRequested(oesTexId, stMatrix, u, it, outputSize.width, outputSize.height, tsNanos)
         }
 
         GLES20.glUseProgram(program)
@@ -933,6 +1079,70 @@ class CameraGlPipeline(
         }
     }
 
+    /** [AutoAreaTuner]'s way to the camera. */
+    private inner class TunerHooks : AutoAreaTuner.Hooks {
+        override fun spec(): CameraControlSpec = controls
+        override fun caps(): CameraCapabilities? = caps
+        override fun areaInFrame(): RectNorm? = if (texCropFinalized) currentAoi() else null
+        override fun report(): CaptureReport? = lastCaptureReport
+
+        override fun setOverride(o: AutoOverride?, reissue: Boolean): Long {
+            if (reissue && o != autoOverride) {
+                // Exposure and focus steps change the whole picture: not motion.
+                motionGate.beginDisturbance(CameraDisturbance.CONTROLS)
+            }
+            autoOverride = o
+            if (reissue) reissueControls()
+            return requestGeneration.get()
+        }
+
+        override suspend fun awaitApplied(generation: Long, lensStill: Boolean): Long =
+            awaitResult(generation, APPLY_TIMEOUT_MS) { r ->
+                !lensStill || r.get(CaptureResult.LENS_STATE).let { it == null || it == CaptureResult.LENS_STATE_STATIONARY }
+            }
+
+        override suspend fun awaitConverged(generation: Long, exposure: Boolean, focus: Boolean): Long {
+            // Give auto a moment to react before believing it has converged.
+            delay(AUTO_REACT_MS)
+            return awaitResult(generation, CONVERGE_TIMEOUT_MS) { r ->
+                (!exposure || r.get(CaptureResult.CONTROL_AE_STATE).let { it == null || it in AE_SETTLED }) &&
+                    (!focus || r.get(CaptureResult.CONTROL_AF_STATE).let { it == null || it in AF_SETTLED })
+            }
+        }
+
+        // withTimeoutOrNull, not withTimeout: the latter's exception is a CancellationException,
+        // which would end the tuner quietly instead of counting as a failed tune.
+        override suspend fun frame(region: RectNorm, maxEdge: Int, minTimestampNs: Long): AreaTuning.LumaPlane =
+            withTimeoutOrNull(FRAME_TIMEOUT_MS) { areaReadback.request(region, maxEdge, minTimestampNs).await() }
+                ?: throw IllegalStateException("camera not delivering frames")
+    }
+
+    /** The sensor timestamp of the first result from request [generation] or later that
+     *  [accepts]; after [timeoutMs], whatever the latest result's is. */
+    private suspend fun awaitResult(generation: Long, timeoutMs: Long, accepts: (TotalCaptureResult) -> Boolean): Long {
+        val w = ResultWaiter(generation, accepts, CompletableDeferred())
+        resultWaiters += w
+        return try {
+            withTimeoutOrNull(timeoutMs) { w.done.await() } ?: lastResultTimestampNs.get()
+        } finally {
+            resultWaiters.remove(w)
+        }
+    }
+
+    /** Re-issue the repeating request with the current controls and override. */
+    private fun reissueControls() {
+        val device = cameraDevice ?: return
+        val session = captureSession ?: return
+        val surface = cameraSurface ?: return
+        runCatching {
+            session.setRepeatingRequest(buildRecordRequest(device, surface), captureMonitor, callbackHandler)
+        }.onFailure {
+            Log.w(TAG, "reissueControls: setRepeatingRequest failed", it)
+            health.event("setRepeatingRequestFailed", it.message)
+            motionGate.endDisturbance(CameraDisturbance.CONTROLS)
+        }
+    }
+
     /**
      * The area of interest as the recorded frame shows it: the AE region (else the AF region),
      * which auto steers by, moved from sensor coordinates into the rotated, zoomed output frame.
@@ -1084,6 +1294,9 @@ class CameraGlPipeline(
         val session = createCaptureSession(device, listOf(surface), failed)
         delay(500)
         if (failed.get() || !running) { session.close(); throw IllegalStateException("session failed asynchronously") }
+        // A fresh session starts from the phone's own auto on the area, and tunes it afresh: the
+        // light may be nothing like it was when the camera last ran.
+        tuner.onControls(controls, restart = true)
         session.setRepeatingRequest(buildRecordRequest(device, surface), captureMonitor, callbackHandler)
         captureSession = session
         Log.i(TAG, "capture session up")
@@ -1106,6 +1319,8 @@ class CameraGlPipeline(
         // left a frame in which the view had jumped and the gate was still open.
         motionGate.beginDisturbance(CameraDisturbance.CONTROLS)
         controls = spec
+        // A new (or no) area drops what auto held for the old one, in the request built below.
+        tuner.onControls(spec)
         health.event("applyControls")
         // A zoom change moves work between the camera and GL, so the split is redone before the
         // request is rebuilt below. The shader does *not* pick the new crop up on its next frame:
@@ -1170,8 +1385,9 @@ class CameraGlPipeline(
     private fun buildRecordRequest(device: CameraDevice, surface: Surface): CaptureRequest =
         device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
             addTarget(surface)
+            setTag(requestGeneration.incrementAndGet())
             caps?.let {
-                CameraControlApply.applyTo(this, controls, it)
+                CameraControlApply.applyTo(this, controls, it, autoOverride)
                 CameraControlApply.applyZoom(this, requestedSplit?.hwRatio ?: 1f, it)
             }
         }.build()
@@ -1194,6 +1410,14 @@ class CameraGlPipeline(
         ) {
             lastCaptureResultMs.set(SystemClock.elapsedRealtime())
             val n = captureResultsThisRun.incrementAndGet()
+            // A few frames' worth is plenty for anyone reading it; skip the allocation otherwise.
+            if (n % CAPTURE_REPORT_EVERY == 0L || lastCaptureReport == null) {
+                lastCaptureReport = CaptureReport(
+                    exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
+                    sensitivityIso = result.get(CaptureResult.SENSOR_SENSITIVITY),
+                    focusDistanceDiopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE),
+                )
+            }
             // Controls are applied by the request this result came from, so by definition they
             // have taken effect by now.
             motionGate.endDisturbance(CameraDisturbance.CONTROLS)
@@ -1216,6 +1440,16 @@ class CameraGlPipeline(
             }
 
             val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+            lastResultTimestampNs.set(ts)
+            if (resultWaiters.isNotEmpty()) {
+                val generation = request.tag as? Long ?: 0L
+                for (w in resultWaiters) {
+                    if (generation >= w.minGeneration && w.accepts(result)) {
+                        resultWaiters.remove(w)
+                        w.done.complete(ts)
+                    }
+                }
+            }
             val applied = AppliedZoomReader.read(result, caps)
             zoomFeedback.record(ts, applied)
             val want = requestedSplit?.hwRatio ?: 1f
@@ -1343,6 +1577,7 @@ class CameraGlPipeline(
             encoderInputSurface = null
             motionReadback.releaseGl()
             snapshots.releaseGl()
+            areaReadback.releaseGl()
             runCatching { EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT) }
             runCatching { EGL14.eglDestroySurface(eglDisplay, encoderWindowSurface) }
             runCatching { EGL14.eglDestroyContext(eglDisplay, eglContext) }
@@ -1381,6 +1616,7 @@ class CameraGlPipeline(
         lastFrameMs.set(0); lastCaptureResultMs.set(0); runFirstFrameMs.set(0)
         framesThisRun.set(0); captureResultsThisRun.set(0); encodedThisRun.set(0)
         bufferLostThisRun.set(0)
+        lastCaptureReport = null
         swapsThisRun.set(0); swapFailuresThisRun.set(0); lastSwapError = 0
 
         glHandler = null
@@ -1410,14 +1646,33 @@ class CameraGlPipeline(
         return physId ?: logicalId
     }
 
-    /** The size to capture and encode at: the viewing size, as LIVE uses - see
-     *  [RecordingSizeSelection.recordingSize] for why it is no longer reduced for zoom. */
+    /** The size to stream at: the viewing size - see [RecordingSizeSelection.recordingSize] for why
+     *  it is never reduced for zoom. The encoder may run smaller ([encodeSize]). */
     private fun pickRecordingSize(): Size {
         val id = sizingCameraId() ?: return Size(1280, 720)
         val size = RecordingSizeSelection.recordingSize(cameraManager, id, appConfig.get().videoResolution)
         health.gauge("viewingSize", "${size.width}x${size.height}")
         return size
     }
+
+    /** The aspect trim to size the encoder with before this run's first frame measures it: the
+     *  last run's, when it was at the same sizes, else the trim for a camera that doesn't swap
+     *  axes. A wrong guess (a camera that does) is put right by a rebuild once frames flow. */
+    private fun predictedTexCrop(): Pair<Float, Float> =
+        if (texCropMeasuredFor == sourceSize to recordingSize) texCropX to texCropY
+        else CameraFraming.computeTexCrop(sourceSize.width, sourceSize.height, recordingSize.width, recordingSize.height)
+
+    /** How much of the current zoom GL makes up by magnifying, given the aspect trim [texCrop]. */
+    private fun glResidualFor(texCrop: Pair<Float, Float>): Float = ZoomGeometry.split(
+        viewSensor = ZoomGeometry.viewToSensor(zoomView() ?: ZoomGeometry.FULL, texCrop.first, texCrop.second),
+        lut = zoomLut.entries,
+        texCropX = texCrop.first,
+        texCropY = texCrop.second,
+    ).glResidual
+
+    /** The size to encode the current zoom at - see [RecordingSizeSelection.encodeSize]. */
+    private fun desiredEncodeSize(texCrop: Pair<Float, Float>): Size =
+        RecordingSizeSelection.encodeSize(recordingSize, glResidualFor(texCrop), offeredSizes)
 
     /** The camera → SurfaceTexture buffer size for [target]'s aspect ratio - see
      *  [CameraFraming.pickSourceSize]. */
