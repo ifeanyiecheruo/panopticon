@@ -63,7 +63,7 @@ sentinel errors.
 | `identity` | keypair | Generates/persists the controller's Ed25519 keypair (the `publicKey` in `POST /api/pair`). |
 | `pairing` | Add-phone flow | `POST /api/pair` with this controller's identity; classifies failure into two distinct UI messages — unreachable address vs invalid/expired invite. Does the opportunistic calibration ingest right after a successful pair. `ParseInviteURL` splits a full URL into (address, code). |
 | `unpair` | teardown | `Unpair` (safe): checks `GET /api/segments` for un-archived footage → `needs_confirmation` if any; requires the phone reachable **and** the revoke to succeed (or `401`) before `store.DeletePhone`. `Force`: best-effort revoke, drops the row regardless. Either way archived footage is kept; `syncer.reconcile` stops the phone's goroutine on its next tick. |
-| `phoneaddr` | address upkeep | `Check` / `CheckAll`: does an address reach this phone (`GET /api/device` with its token, 3s): `ok`, `unreachable`, or `wrong_phone` on a `401`. `Failover`: for a phone not answering at its base URL, switch to the first of its other known addresses that answers. Called by the sync loop and `GetPhoneDetail` on `ErrUnreachable`. |
+| `phoneaddr` | address upkeep | `Check` / `CheckAll`: does an address reach this phone (`GET /api/device` with its token, 3s): `ok`, `unreachable`, or `wrong_phone` on a `401`. `Kind`: the network an address reaches the phone over, cheapest first, from what its host resolves to - `lan` (a network this computer is on), `private` (another private network), `tailscale` (100.64.0.0/10, fd7a:115c:a1e0::/48), `internet`, `unknown`; the user's order breaks ties. `Failover`: for a phone not answering at its base URL, switch to the cheapest of its other known addresses that answers (called by the sync loop and `GetPhoneDetail` on `ErrUnreachable`). `Improve`: for a phone that is answering, check only its cheaper addresses and move to the cheapest that answers - back to the LAN after a blip put it on Tailscale (the sync loop, on its first reaching tick and then hourly). Saving the address list also makes the cheapest that answers the one in use. |
 | `phoneapi.Client` | HTTP client | One explicit context timeout per call type (short for metadata, long for downloads). Typed sentinels: `ErrUnreachable`, `ErrUnauthorized`, `ErrInvalidInvite`, `ErrEvicted`, `ErrUnknownCamera`, `*InvalidControlKeyError{Key,Reason}`. |
 | `phoneapi/camera.go` | client surface | `/api/cameras`, `/api/cameras/active`, `/api/camera/capabilities`, `/api/camera/state`. |
 | `phoneapi/calibration.go` | client surface | `/api/calibration/result` — decodes the full per-resolution zoom map. |
@@ -82,7 +82,7 @@ sentinel errors.
 ### 3.4 Data
 
 - Writes the `identity` row (once) and `phones` rows (on pair) / deletes them (on unpair).
-- `phoneaddr.Failover` rewrites `phones.base_url` to another of the phone's `phone_addresses`.
+- `phoneaddr.Failover` / `Improve` rewrite `phones.base_url` to another of the phone's `phone_addresses`.
 - Holds no footage or config data.
 
 ### 3.5 Processing and behaviour
@@ -98,7 +98,12 @@ sentinel errors.
   [`0002`](../decisions/0002-http-api-surface-and-auth.md).
 - **Invite needs address + code; identity is a public key, never an IP** —
   [`0003`](../decisions/0003-pairing-and-unpairing.md). A phone's addresses are editable
-  after pairing, and the controller fails over between them (same ADR). QR (which carries both) is
+  after pairing, and the controller fails over between them (same ADR), preferring the cheapest
+  network: on the LAN, Tailscale costs the phone CPU (it encrypts every byte in software) and, when
+  its direct path fails, a detour through a relay. Measured from the dev PC to the Pixel 7 Pro, LAN
+  and a direct Tailscale path were alike (30 vs 37ms a request, 6-11 Mbit/s each), so it ranks by
+  network, not by ping. Before this, a one-tick LAN blip on 11-21 left the 7 Pro on Tailscale for
+  a week. QR (which carries both) is
   [`../../plan/qr-pairing.md`](../../plan/qr-pairing.md).
 - **Unpair vs Force unpair as two distinct actions** —
   [`0003`](../decisions/0003-pairing-and-unpairing.md): safe Unpair must keep local

@@ -543,6 +543,7 @@ export namespace main {
 	    address: string;
 	    active: boolean;
 	    reach?: string;
+	    kind: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new PhoneAddressView(source);
@@ -553,6 +554,7 @@ export namespace main {
 	        this.address = source["address"];
 	        this.active = source["active"];
 	        this.reach = source["reach"];
+	        this.kind = source["kind"];
 	    }
 	}
 	export class PhoneAddressesResult {

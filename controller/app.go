@@ -283,6 +283,11 @@ type PhoneAddressView struct {
 	// ("ok" | "unreachable" | "wrong_phone" | "error"); empty when the list
 	// was only read.
 	Reach string `json:"reach,omitempty"`
+	// Kind is the network it reaches the phone over, cheapest first: "lan"
+	// (this computer's own network), "private" (another private network),
+	// "tailscale", "internet", or "unknown" (it doesn't resolve). Of the
+	// addresses that answer, the cheapest is used.
+	Kind string `json:"kind"`
 }
 
 type PhoneAddressesResult struct {
@@ -302,7 +307,8 @@ func (a *App) GetPhoneAddresses(phoneID string) PhoneAddressesResult {
 	if err != nil {
 		return PhoneAddressesResult{Error: err.Error()}
 	}
-	return PhoneAddressesResult{OK: true, Addresses: addressViews(addresses, phone.BaseURL, nil)}
+	kinds := phoneaddr.Kinds(a.ctxOrBackground(), addresses)
+	return PhoneAddressesResult{OK: true, Addresses: addressViews(addresses, phone.BaseURL, nil, kinds)}
 }
 
 // SetPhoneAddresses replaces a paired phone's addresses, so a phone whose IP
@@ -310,8 +316,8 @@ func (a *App) GetPhoneAddresses(phoneID string) PhoneAddressesResult {
 // checked with the phone's token first. One that answers as a different phone
 // fails the whole save; one that doesn't answer is kept, since it may be an
 // address the phone only has some of the time. The address in use becomes the
-// first that reached the phone, else the current one if still listed, else
-// the first listed.
+// cheapest that reached the phone (see phoneaddr.Kind; the list's order breaks
+// ties), else the current one if still listed, else the first listed.
 func (a *App) SetPhoneAddresses(phoneID string, entered []string) PhoneAddressesResult {
 	phone, err := a.store.GetPhone(phoneID)
 	if err != nil {
@@ -330,17 +336,18 @@ func (a *App) SetPhoneAddresses(phoneID string, entered []string) PhoneAddresses
 	ctx, cancel := context.WithTimeout(a.ctxOrBackground(), 10*time.Second)
 	defer cancel()
 	reach := phoneaddr.CheckAll(ctx, addresses, phone.Token)
+	kinds := phoneaddr.Kinds(ctx, addresses)
 	for i, r := range reach {
 		if r == phoneaddr.ReachWrongPhone {
 			return PhoneAddressesResult{
 				Error:     fmt.Sprintf("%s answered, but not as %s: it's another phone, or this phone no longer accepts this controller.", addresses[i], phone.Name),
-				Addresses: addressViews(addresses, "", reach),
+				Addresses: addressViews(addresses, "", reach, kinds),
 			}
 		}
 	}
 
 	active := addresses[0]
-	if i := slices.Index(reach, phoneaddr.ReachOK); i >= 0 {
+	if i := phoneaddr.Cheapest(kinds, reach); i >= 0 {
 		active = addresses[i]
 	} else if slices.Contains(addresses, phone.BaseURL) {
 		active = phone.BaseURL
@@ -348,13 +355,13 @@ func (a *App) SetPhoneAddresses(phoneID string, entered []string) PhoneAddresses
 	if err := a.store.SetPhoneAddresses(phoneID, addresses, active); err != nil {
 		return PhoneAddressesResult{Error: err.Error()}
 	}
-	return PhoneAddressesResult{OK: true, Addresses: addressViews(addresses, active, reach)}
+	return PhoneAddressesResult{OK: true, Addresses: addressViews(addresses, active, reach, kinds)}
 }
 
-func addressViews(addresses []string, active string, reach []phoneaddr.Reach) []PhoneAddressView {
+func addressViews(addresses []string, active string, reach []phoneaddr.Reach, kinds []phoneaddr.Kind) []PhoneAddressView {
 	out := make([]PhoneAddressView, len(addresses))
 	for i, addr := range addresses {
-		out[i] = PhoneAddressView{Address: addr, Active: addr == active}
+		out[i] = PhoneAddressView{Address: addr, Active: addr == active, Kind: string(kinds[i])}
 		if reach != nil {
 			out[i].Reach = string(reach[i])
 		}
