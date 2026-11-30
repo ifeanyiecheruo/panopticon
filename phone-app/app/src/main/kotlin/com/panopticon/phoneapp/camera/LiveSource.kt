@@ -25,8 +25,10 @@ interface LiveSource {
 
     suspend fun stopBroadcasting()
 
-    /** Called on every playlist/segment GET, so the inactivity watchdog knows someone is watching. */
-    fun touch()
+    /** Called on every playlist/segment GET, so the inactivity watchdog knows someone is watching.
+     *  [hint] is that viewer's `maxSize` - its display box in pixels, (width, height) - if it
+     *  sent one; see [LiveSizing]. */
+    fun touch(hint: Pair<Int, Int>? = null)
 
     /** Why this source won't broadcast right now (`POST /api/live/start` answers `409` with it),
      *  or null if it will. A caller recording can fall back to stills. */
@@ -49,11 +51,12 @@ interface LiveSource {
 }
 
 /**
- * Live view off the pipeline's one encoder, which runs continuously in RECORD and LIVE whether or
- * not a clip is being written. The drain thread hands every encoded access unit to [feed]; while
- * nobody is watching that is one volatile read, and while someone is it goes to a [LiveHlsRelay].
- * No second encoder: the view is the recording, as it is being recorded. Switching between RECORD
- * and LIVE doesn't touch it, so a viewer's stream simply carries on.
+ * The live view's stream, in RECORD and LIVE alike. While someone is watching, [feed] gets every
+ * encoded access unit of the live view's own small encoder ([LiveEncoder], sized by
+ * [LiveSizing] from heat and the viewers' [touch] hints - decision 0018); while nobody is, that
+ * is one volatile read. On a phone that won't run a second encoder it is fed from the recording
+ * encoder instead ([fromRecording]), as before 0018. Switching between RECORD and LIVE doesn't
+ * touch it, so a viewer's stream simply carries on.
  *
  * The relay begins on the next keyframe (it drops what comes before), and [requestKeyFrame] asks
  * the encoder for one straight away so a viewer isn't kept waiting for the 1s GOP to come round.
@@ -80,6 +83,25 @@ internal class LiveTap(
     @Volatile private var relaySize: String? = null
     @Volatile private var currentSize: String? = null
 
+    /** Viewers' `maxSize` hints, by size, with when each was last asked for. One expires when no
+     *  request has carried it for [inactivityTimeoutMs] - its viewer has gone. */
+    private val hints = java.util.concurrent.ConcurrentHashMap<Pair<Int, Int>, Long>()
+
+    /** When the current broadcast started (elapsedRealtime), 0 while none. */
+    @Volatile var startedAtMs = 0L
+        private set
+
+    /** Fed from the recording encoder rather than a [LiveEncoder] of its own - the fallback for
+     *  a phone that won't run two. Set by the pipeline. */
+    @Volatile var fromRecording = false
+
+    /** The hints still current. */
+    fun activeHints(): List<Pair<Int, Int>> {
+        val cutoff = SystemClock.elapsedRealtime() - inactivityTimeoutMs
+        hints.entries.removeIf { it.value < cutoff }
+        return hints.keys.toList()
+    }
+
     val isBroadcasting: Boolean get() = relay != null
 
     override fun refusal(): String? = refuse()
@@ -91,18 +113,21 @@ internal class LiveTap(
             if (!isProducing()) return LiveSource.STILL_ARMING
             relay = LiveHlsRelay(liveDir)
             relaySize = currentSize
+            startedAtMs = SystemClock.elapsedRealtime()
             watchdog = scope.launch { watch() }
         }
         runCatching(requestKeyFrame).onFailure { Log.w(TAG, "keyframe request failed", it) }
         onBroadcastingChanged(true)
-        Log.i(TAG, "live view started off the recording encoder ($currentSize)")
+        Log.i(TAG, "live view started" + if (fromRecording) " off the recording encoder ($currentSize)" else "")
         return 1
     }
 
     override suspend fun stopBroadcasting() = stop("stopped")
 
-    override fun touch() {
-        lastAccessMs = SystemClock.elapsedRealtime()
+    override fun touch(hint: Pair<Int, Int>?) {
+        val now = SystemClock.elapsedRealtime()
+        lastAccessMs = now
+        if (hint != null) hints[hint] = now
     }
 
     /** Drain thread, once per encoded access unit. Cheap when nobody is watching. */
@@ -111,14 +136,15 @@ internal class LiveTap(
     }
 
     /**
-     * The pipeline is (re)starting its encoder at [width] x [height]. The relay carries the
-     * stream's SPS/PPS from its first sample, so it survives a restart at the same size (the
-     * player rides out the gap), but not a new size: then it stops, and the viewer starts over.
+     * The pipeline is (re)starting its recording encoder at [width] x [height]. That only matters
+     * when the stream is the recording's ([fromRecording]): then a new size ends it and the viewer
+     * starts over. The live view's own encoder changes size behind a discontinuity instead
+     * (see [LiveHlsRelay]).
      */
     fun outputSizeChanged(width: Int, height: Int) {
         val size = "${width}x$height"
         currentSize = size
-        if (relay != null && relaySize != size) stop("output size changed to $size")
+        if (fromRecording && relay != null && relaySize != size) stop("output size changed to $size")
     }
 
     /** The pipeline is going away. Doesn't block the caller: the relay's worker can take a
@@ -152,13 +178,15 @@ internal class LiveTap(
     private fun detach(): LiveHlsRelay? = synchronized(lock) {
         watchdog?.cancel()
         watchdog = null
+        hints.clear()
+        startedAtMs = 0L
         relay.also { relay = null; relaySize = null }
     }
 
     private fun finish(r: LiveHlsRelay, reason: String) {
         r.stop()
         onBroadcastingChanged(false)
-        Log.i(TAG, "live view off the recording encoder ended: $reason")
+        Log.i(TAG, "live view ended: $reason")
     }
 
     override fun currentPlaylist(): String? = relay?.currentPlaylist()

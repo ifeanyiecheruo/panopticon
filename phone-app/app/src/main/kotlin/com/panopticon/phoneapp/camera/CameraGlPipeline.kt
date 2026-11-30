@@ -94,9 +94,21 @@ private const val READBACK_H = 120
 private const val ROLE = "record"
 
 /** `PowerManager` thermal status (2 = moderate) from which [CameraGlPipeline.liveTap] refuses a
- *  live view while recording. The thermal guard shuts the camera down at `severe` (3) by default;
- *  this gives up the optional extra one step before that. */
+ *  live view while recording - only on a phone that streams the recording itself
+ *  ([LiveTap.fromRecording]), which can't make the stream any cheaper. With its own encoder the
+ *  live view shrinks with heat instead ([LiveSizing]). The thermal guard shuts the camera down at
+ *  `severe` (3) by default. */
 private const val LIVE_WHILE_RECORDING_MAX_SEVERITY = 2
+
+/** A viewer's first hint arrives with its first playlist request, just after `POST
+ *  /api/live/start`: wait this long before sizing the live encoder, so it opens at the right
+ *  size instead of correcting itself straight away. */
+private const val LIVE_FIRST_SIZE_WAIT_MS = 1_000L
+
+/** How long a larger live size must stay allowed before the live encoder grows to it. Shrinking
+ *  is immediate (heat, a smaller viewer); growing waits, so a phone hovering at a thermal
+ *  threshold doesn't restart the live encoder every few seconds. */
+private const val LIVE_UPSIZE_SETTLE_MS = 30_000L
 
 /** Capture results a fresh pipeline must deliver before its start-up disturbance is over - about
  *  two thirds of a second at 30fps, which is enough for auto-exposure and white balance to settle
@@ -332,14 +344,14 @@ class CameraGlPipeline(
      * Live video while recording, off the recording encoder's own output - see [LiveTap]. Idle
      * (one volatile read per encoded frame) until a viewer calls `POST /api/live/start`.
      */
-    internal val liveTap = LiveTap(
+    internal val liveTap: LiveTap = LiveTap(
         liveDir = liveDir,
         // Watching while recording costs mostly Wi-Fi (~+250mW at 4Mbps on the Pixel 7 Pro) on
         // top of a pipeline that already runs all day. Once the phone is warm, keep that for the
         // recording: the viewer falls back to stills, which cost a fraction of it.
         // Only while recording: in LIVE, watching is the only reason the camera is on at all.
         refuse = {
-            val t = if (recordingEnabled) ThermalReader.read(context) else null
+            val t = if (recordingEnabled && liveFromRecording()) ThermalReader.read(context) else null
             if (t != null && t.supported && t.severity >= LIVE_WHILE_RECORDING_MAX_SEVERITY) {
                 "phone is warm (thermal ${t.level}): no live view while recording, stills only"
             } else {
@@ -348,7 +360,12 @@ class CameraGlPipeline(
         },
         isProducing = { running && trackFormat != null },
         requestKeyFrame = {
-            encoder?.setParameters(android.os.Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
+            // A new live encoder opens on a keyframe anyway; one already running is asked.
+            if (liveFromRecording()) {
+                encoder?.setParameters(android.os.Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
+            } else {
+                liveEncoder?.requestKeyFrame()
+            }
         },
         onBroadcastingChanged = onBroadcastingChanged,
     )
@@ -378,6 +395,16 @@ class CameraGlPipeline(
     private var encoder: MediaCodec? = null
     /** What the encoder was last told to spend - [EncoderBitrate]. Supervisor and setup only. */
     private var encoderBitRate = EncoderBitrate.MAX
+    /** [LiveTap.fromRecording], for [liveTap]'s own callbacks (which can't name it while it is
+     *  being built). */
+    private fun liveFromRecording(): Boolean = liveTap.fromRecording
+
+    /** The frame rate the camera delivered over the last bitrate window. Supervisor only. */
+    private var recentFps = 30.0
+
+    /** The live view's own encoder while someone is watching ([LiveEncoder], decision 0018).
+     *  Created, drawn into and released on the GL thread; read anywhere. */
+    @Volatile private var liveEncoder: LiveEncoder? = null
     private var encoderInputSurface: Surface? = null
     @Volatile private var trackFormat: MediaFormat? = null
 
@@ -686,6 +713,85 @@ class CameraGlPipeline(
         health.gauge("zoom.requestedRatio", requestedSplit?.hwRatio ?: 1f)
     }
 
+    /**
+     * Starts, resizes or stops the live view's own encoder to match [LiveSizing]'s choice: none
+     * without a viewer, smaller at once, larger only once it has been allowed for
+     * [LIVE_UPSIZE_SETTLE_MS] (tracked in [upWantedSinceMs], returned updated). A phone that
+     * won't run a second encoder is switched to streaming the recording ([LiveTap.fromRecording])
+     * for the rest of this pipeline.
+     */
+    private fun manageLiveEncoder(now: Long, upWantedSinceMs: Long): Long {
+        if (liveTap.fromRecording) return 0L
+        val current = liveEncoder
+        val started = liveTap.startedAtMs
+        val want: Pair<Int, Int>? = when {
+            !liveTap.isBroadcasting || started == 0L -> null
+            current == null && now - started < LIVE_FIRST_SIZE_WAIT_MS -> return 0L
+            else -> {
+                val t = ThermalReader.read(context)
+                val severity = if (t.supported) t.severity else null
+                val hints = liveTap.activeHints()
+                health.gauge("live.cap", LiveSizing.thermalCapLongEdge(severity))
+                health.gauge("live.hints", hints.joinToString(",") { "${it.first}x${it.second}" }.ifEmpty { "none" })
+                LiveSizing.choose(outputSize.width to outputSize.height, severity, hints)
+            }
+        }
+        val have = current?.let { it.width to it.height }
+        if (want == have) return 0L
+        val growing = want != null && have != null && want.first * want.second > have.first * have.second
+        if (growing) {
+            if (upWantedSinceMs == 0L) return now
+            if (now - upWantedSinceMs < LIVE_UPSIZE_SETTLE_MS) return upWantedSinceMs
+        }
+        switchLiveEncoder(want)
+        return 0L
+    }
+
+    /** Replaces the live encoder with one at [size] (null: none). Blocks on the GL thread. */
+    private fun switchLiveEncoder(size: Pair<Int, Int>?) {
+        runOnGl {
+            liveEncoder?.let { old ->
+                liveEncoder = null
+                runCatching { EGL14.eglDestroySurface(eglDisplay, old.eglSurface) }
+                old.eglSurface = EGL14.EGL_NO_SURFACE
+                old.release()
+            }
+            var target = size
+            while (target != null) {
+                val (w, h) = target
+                try {
+                    val le = LiveEncoder.create(
+                        w, h, EncoderBitrate.forFrames(w, h, recentFps, LiveSizing.MAX_BIT_RATE),
+                    ) { data, ptsUs, flags, format -> liveTap.feed(data, ptsUs, flags, format) }
+                    val surface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, le.inputSurface, intArrayOf(EGL14.EGL_NONE), 0)
+                    if (surface == EGL14.EGL_NO_SURFACE) {
+                        le.release()
+                        throw IllegalStateException("eglCreateWindowSurface failed for the live encoder")
+                    }
+                    le.eglSurface = surface
+                    liveEncoder = le
+                    health.event("liveEncoder", "${w}x$h at ${le.bitRate}bit/s")
+                    break
+                } catch (t: Throwable) {
+                    // Another size may suit this encoder; past the smallest, it won't run two.
+                    val next = LiveSizing.stepDown(maxOf(w, h))
+                    Log.w(TAG, "live encoder at ${w}x$h failed: ${t.message}" + if (next == null) "; streaming the recording" else "")
+                    target = next?.let { LiveSizing.sizeAt(outputSize.width to outputSize.height, it) }
+                    if (target == null) {
+                        health.event("liveEncoderUnavailable", t.message ?: t.javaClass.simpleName)
+                        liveTap.fromRecording = true
+                        // The stream is now the recording's: start it on a keyframe.
+                        runCatching { encoder?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) }
+                    }
+                }
+            }
+        }
+        val le = liveEncoder
+        health.gauge("live.size", le?.let { "${it.width}x${it.height}" } ?: "none")
+        health.gauge("live.bitRate", le?.bitRate ?: 0)
+        health.gauge("live.source", if (liveTap.fromRecording) "recordingEncoder" else "ownEncoder")
+    }
+
     private suspend fun superviseUntilError() {
         val upAt = SystemClock.elapsedRealtime()
         var nextThermalSampleMs = 0L
@@ -693,6 +799,8 @@ class CameraGlPipeline(
         var resizeWantedSinceMs = 0L
         var bitrateWindowStartMs = upAt
         var bitrateWindowFrames = framesThisRun.get()
+        var nextLiveCheckMs = 0L
+        var liveUpWantedSinceMs = 0L
         while (running) {
             fatal.get()?.let { throw IllegalStateException(it) }
             val out = lastOutputMs.get()
@@ -705,6 +813,14 @@ class CameraGlPipeline(
                 val fps = (frames - bitrateWindowFrames) * 1000.0 / (now - bitrateWindowStartMs)
                 bitrateWindowStartMs = now
                 bitrateWindowFrames = frames
+                recentFps = fps
+                liveEncoder?.let { le ->
+                    val liveWant = EncoderBitrate.forFrames(le.width, le.height, fps, LiveSizing.MAX_BIT_RATE)
+                    if (EncoderBitrate.worthChanging(le.bitRate, liveWant)) {
+                        le.setBitRate(liveWant)
+                        health.gauge("live.bitRate", le.bitRate)
+                    }
+                }
                 val want = EncoderBitrate.forFrames(outputSize.width, outputSize.height, fps)
                 if (out != 0L && EncoderBitrate.worthChanging(encoderBitRate, want)) {
                     val applied = runCatching {
@@ -736,6 +852,11 @@ class CameraGlPipeline(
                         )
                     }
                 }
+            }
+            // The live view's own encoder follows the viewers and the heat (decision 0018).
+            if (now >= nextLiveCheckMs) {
+                nextLiveCheckMs = now + RESIZE_CHECK_MS
+                liveUpWantedSinceMs = manageLiveEncoder(now, liveUpWantedSinceMs)
             }
             // A slow thermal time series across the whole run, recording or not. This is what
             // turns "the pipeline dies more often at 4K" into either "because it is cooking" or
@@ -947,6 +1068,19 @@ class CameraGlPipeline(
                 health.event("swapFailed", "0x${Integer.toHexString(err)}")
             }
         }
+        // The live view: the same draw (program, texture, rect and rotated quad are all still
+        // bound), smaller, into its own encoder.
+        liveEncoder?.let { le ->
+            if (le.eglSurface != EGL14.EGL_NO_SURFACE &&
+                EGL14.eglMakeCurrent(eglDisplay, le.eglSurface, le.eglSurface, eglContext)
+            ) {
+                GLES20.glViewport(0, 0, le.width, le.height)
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                EGLExt.eglPresentationTimeANDROID(eglDisplay, le.eglSurface, tsNanos)
+                EGL14.eglSwapBuffers(eglDisplay, le.eglSurface)
+                EGL14.eglMakeCurrent(eglDisplay, encoderWindowSurface, encoderWindowSurface, eglContext)
+            }
+        }
     }
 
     /** Motion-analysis thread (see [MotionReadback]). [now] is when the frame was captured. */
@@ -1024,7 +1158,8 @@ class CameraGlPipeline(
         val f = Frame(bytes, info.presentationTimeUs, info.flags, key)
         // A viewer, if there is one, gets every access unit as it is encoded - motion or not.
         // The relay only reads the bytes; the ring and muxer below share the same array.
-        trackFormat?.let { liveTap.feed(bytes, info.presentationTimeUs, info.flags, it) }
+        // Only on a phone without a live encoder of its own (LiveTap.fromRecording).
+        if (liveTap.fromRecording) trackFormat?.let { liveTap.feed(bytes, info.presentationTimeUs, info.flags, it) }
 
         if (recStartPtsUs < 0) {
             recStartPtsUs = f.ptsUs
@@ -1569,6 +1704,12 @@ class CameraGlPipeline(
         drainThread = null
 
         runOnGl {
+            liveEncoder?.let { le ->
+                liveEncoder = null
+                runCatching { EGL14.eglDestroySurface(eglDisplay, le.eglSurface) }
+                le.eglSurface = EGL14.EGL_NO_SURFACE
+                le.release()
+            }
             runCatching { encoder?.signalEndOfInputStream() }
             runCatching { encoder?.stop() }
             runCatching { encoder?.release() }

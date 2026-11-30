@@ -80,9 +80,14 @@ class LiveHlsRelay(
     private var lastAccessUnitPtsUs = -1L
     private var currentSegmentBuffer = SegmentBuffer()
 
-    private data class PlaylistEntry(val seq: Int, val durationSec: Double)
+    /** [discontinuity]: the segment starts a new encoding (another size) - `#EXT-X-DISCONTINUITY`. */
+    private data class PlaylistEntry(val seq: Int, val durationSec: Double, val discontinuity: Boolean)
     private val playlistSegments = ArrayDeque<PlaylistEntry>()
     private var mediaSequence = 0
+    /** `#EXT-X-DISCONTINUITY-SEQUENCE`: discontinuities that have slid out of the window. */
+    private var discontinuitySequence = 0
+    /** Whether the segment being built starts a new encoding. */
+    private var currentSegmentDiscontinuity = false
 
     // In-progress segment's parts (byte ranges within currentSegmentBuffer) - cleared by
     // startNewSegmentLocked. Only the *current* segment ever advertises parts; once it finalizes
@@ -211,8 +216,21 @@ class LiveHlsRelay(
     // so rebase to 0 at the first sample to keep every segment's timestamps small.
     private var baseTimestampUs = -1L
 
+    // The format the last sample came with, and whether a new encoding (a format with different
+    // SPS/PPS - the live encoder restarted at another size) is waiting for its first keyframe.
+    private var lastFormat: MediaFormat? = null
+    private var pendingConfig: ByteArray? = null
+
     private fun processSample(sample: QueuedSample) {
-        if (codecConfigBytes == null) codecConfigBytes = extractCodecConfig(sample.format)
+        if (sample.format !== lastFormat) {
+            lastFormat = sample.format
+            val config = extractCodecConfig(sample.format)
+            if (codecConfigBytes == null) {
+                codecConfigBytes = config
+            } else if (config != null && !config.contentEquals(codecConfigBytes)) {
+                pendingConfig = config
+            }
+        }
         if (sample.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) return
         val isKeyFrame = (sample.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
         // The stream has to open on a keyframe: everything before one references frames the
@@ -220,7 +238,16 @@ class LiveHlsRelay(
         // joins mid-GOP and waits here for the next (LiveTap asks for one straight away).
         if (baseTimestampUs < 0 && !isKeyFrame) return
         if (baseTimestampUs < 0) baseTimestampUs = sample.presentationTimeUs
-        handleAccessUnit(sample.data, sample.presentationTimeUs - baseTimestampUs, isKeyFrame)
+        // A new encoding carries on in the same stream, behind a discontinuity, from its first
+        // keyframe. Its timestamps are the same sensor clock, so they carry on too.
+        var startsEncoding = false
+        pendingConfig?.let { config ->
+            if (!isKeyFrame) return
+            codecConfigBytes = config
+            pendingConfig = null
+            startsEncoding = true
+        }
+        handleAccessUnit(sample.data, sample.presentationTimeUs - baseTimestampUs, isKeyFrame, startsEncoding)
     }
 
     private fun extractCodecConfig(format: MediaFormat): ByteArray? {
@@ -239,8 +266,13 @@ class LiveHlsRelay(
         out.write(bytes)
     }
 
-    private fun handleAccessUnit(data: ByteArray, ptsUs: Long, isKeyFrame: Boolean) = synchronized(stateLock) {
-        if (segmentStartPtsUs < 0) {
+    private fun handleAccessUnit(data: ByteArray, ptsUs: Long, isKeyFrame: Boolean, startsEncoding: Boolean = false) = synchronized(stateLock) {
+        if (startsEncoding) {
+            finalizeCurrentSegmentLocked()
+            startNewSegmentLocked(ptsUs)
+            // Only a break if something came before it in this stream.
+            currentSegmentDiscontinuity = segmentSeq > 0
+        } else if (segmentStartPtsUs < 0) {
             startNewSegmentLocked(ptsUs)
         } else if (isKeyFrame && ptsUs - segmentStartPtsUs >= segmentDurationUs) {
             finalizeCurrentSegmentLocked()
@@ -254,6 +286,7 @@ class LiveHlsRelay(
 
     private fun startNewSegmentLocked(ptsUs: Long) {
         segmentStartPtsUs = ptsUs
+        currentSegmentDiscontinuity = false
         currentSegmentBuffer = SegmentBuffer()
         currentSegmentParts.clear()
         partStartPtsUs = -1L
@@ -294,10 +327,12 @@ class LiveHlsRelay(
         } else {
             segmentDurationUs / 1_000_000.0
         }
-        playlistSegments.addLast(PlaylistEntry(seq, actualDurationSec))
+        playlistSegments.addLast(PlaylistEntry(seq, actualDurationSec, currentSegmentDiscontinuity))
         val evictedSeqs = mutableListOf<Int>()
         while (playlistSegments.size > playlistWindowSize) {
-            evictedSeqs.add(playlistSegments.removeFirst().seq)
+            val evicted = playlistSegments.removeFirst()
+            evictedSeqs.add(evicted.seq)
+            if (evicted.discontinuity) discontinuitySequence++
             mediaSequence++
         }
         // In place before the playlist below advertises it, so a fetch never races the write.
@@ -336,7 +371,9 @@ class LiveHlsRelay(
         sb.append("#EXT-X-PART-INF:PART-TARGET=${"%.3f".format(partTargetSec)}\n")
         sb.append("#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=${"%.3f".format(partHoldBackSec)}\n")
         sb.append("#EXT-X-MEDIA-SEQUENCE:$mediaSequence\n")
+        if (discontinuitySequence > 0) sb.append("#EXT-X-DISCONTINUITY-SEQUENCE:$discontinuitySequence\n")
         for (entry in playlistSegments) {
+            if (entry.discontinuity) sb.append("#EXT-X-DISCONTINUITY\n")
             sb.append("#EXTINF:${"%.3f".format(entry.durationSec)},\n")
             sb.append("live-${entry.seq}.ts\n")
         }
@@ -344,6 +381,7 @@ class LiveHlsRelay(
         // above (via playlistSegments) once finalizeCurrentSegmentLocked() promotes it.
         if (segmentStartPtsUs >= 0) {
             val uri = "live-$segmentSeq.ts"
+            if (currentSegmentDiscontinuity) sb.append("#EXT-X-DISCONTINUITY\n")
             for (part in currentSegmentParts) {
                 sb.append("#EXT-X-PART:DURATION=${"%.3f".format(part.durationSec)},URI=\"$uri\"")
                 sb.append(",BYTERANGE=\"${part.endOffset - part.startOffset}@${part.startOffset}\"")

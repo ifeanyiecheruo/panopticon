@@ -19,10 +19,18 @@ cold-camera arming contract.
 > recording off. What this spec says about `LiveHlsRelay`, `TsMuxer` and the routes still holds,
 > except that finished segments are now kept in memory rather than written to the cache dir.
 > Read `LivePipeline` below as history.
+>
+> **Updated by [`0018`](../decisions/0018-live-view-own-encoder.md) (2026-11-30):** while someone
+> watches, the pipeline draws each frame a second time, smaller, into the live view's own
+> `LiveEncoder` (`camera/LiveEncoder.kt`), sized by `camera/LiveSizing.kt` from heat and the
+> viewers' `maxSize` hints, and `LiveTap` relays that instead of the recording encoder's output
+> (which it still does on a phone that won't run two encoders). `LiveHlsRelay` now carries a size
+> change on in the same stream behind `EXT-X-DISCONTINUITY` instead of ending it.
 
 ### 1.2 Scope
 
-Covers `camera/LiveSource.kt` (`LiveTap`), `camera/LiveHlsRelay.kt`, `camera/ts/TsMuxer.kt` (+
+Covers `camera/LiveSource.kt` (`LiveTap`), `camera/LiveEncoder.kt`, `camera/LiveSizing.kt`
+(+ `LiveSizingTest`), `camera/LiveHlsRelay.kt`, `camera/ts/TsMuxer.kt` (+
 `TsMuxerTest`), `http/routes/LiveRoutes.kt`, and `src/debug/DebugLiveReceiver.kt`. The
 hand-rolled MPEG-TS muxing rules are also covered by
 [`../../quirks/mpeg-ts.md`](../../quirks/mpeg-ts.md).

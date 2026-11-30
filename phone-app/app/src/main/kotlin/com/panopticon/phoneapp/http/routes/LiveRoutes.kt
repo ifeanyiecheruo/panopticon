@@ -93,6 +93,9 @@ fun Route.liveRoutes(live: () -> LiveSource?, overheated: () -> Boolean) {
                 ErrorBody("no camera running: live view needs record or live mode"),
             )
             pipeline.refusal()?.let { return@post call.respond(HttpStatusCode.Conflict, ErrorBody(it)) }
+            // The viewer's size hint, if any, before the broadcast starts, so the live encoder
+            // opens at the right size instead of correcting itself a second later.
+            pipeline.touch(viewerHint(call))
             when (val count = pipeline.startBroadcasting()) {
                 LiveSource.STILL_ARMING -> {
                     // Camera is coming up (cold front-camera start): tell the caller to retry.
@@ -120,7 +123,7 @@ fun Route.liveRoutes(live: () -> LiveSource?, overheated: () -> Boolean) {
                 HttpStatusCode.Conflict,
                 ErrorBody("no camera running"),
             )
-            pipeline.touch()
+            pipeline.touch(viewerHint(call))
             // LL-HLS blocking reload: a client that already has a copy of the playlist appends
             // `_HLS_msn`/`_HLS_part` (the next msn/part it doesn't have yet) instead of polling on
             // a fixed interval - this holds the response open until that part (or whole segment,
@@ -147,7 +150,7 @@ fun Route.liveRoutes(live: () -> LiveSource?, overheated: () -> Boolean) {
             val seq = SEGMENT_NAME.matchEntire(name)?.groupValues?.get(1)?.toIntOrNull()
                 ?: return@get call.respond(HttpStatusCode.NotFound, ErrorBody("not a live segment"))
             val pipeline = live() ?: return@get call.respond(HttpStatusCode.NotFound, ErrorBody("no camera running"))
-            pipeline.touch()
+            pipeline.touch(viewerHint(call))
             call.response.header(HttpHeaders.CacheControl, "no-store")
             val bytes = pipeline.readSegment(seq)
             if (bytes != null) {
@@ -174,3 +177,11 @@ fun Route.liveRoutes(live: () -> LiveSource?, overheated: () -> Boolean) {
         }
     }
 }
+
+/**
+ * A viewer's preferred size - `?maxSize=<w>x<h>`, its display box in physical pixels - on any
+ * live request. Hints only ever lower the live view (decision 0018); a malformed one is ignored
+ * rather than refused, since a viewer without one gets a working stream anyway.
+ */
+private fun viewerHint(call: io.ktor.server.application.ApplicationCall): Pair<Int, Int>? =
+    com.panopticon.phoneapp.camera.LiveSizing.parseHint(call.request.queryParameters["maxSize"])
