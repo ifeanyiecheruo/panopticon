@@ -102,7 +102,8 @@ components.
   addresses that don't answer, and makes the first that answered the one in use. No re-pair is
   needed.
 - **Gallery / Trash** — master-detail, not a lightbox. Gallery: per-phone filter chip row,
-  `autoplay` advance. Trash: no chip row, Restore + Delete
+  `autoplay` advance forward in time that loops: after the newest clip it rolls on into the
+  oldest (`clipAfter`), and a lone clip replays itself (`ClipPlayer`'s `loop`). Trash: no chip row, Restore + Delete
   fabs, `Empty trash` gated behind a count-naming confirm. Shift/ctrl multi-select, arrow-key +
   Delete-key nav. Both viewers are the same `ClipPlayer`, transport controls included.
 - **Clip playback** — one `<video>`, one `MediaSource`, one `SourceBuffer` in `sequence` mode

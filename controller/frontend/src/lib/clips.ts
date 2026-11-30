@@ -34,6 +34,15 @@ export function stepKey(clips: ClipView[], current: string | null, dir: 1 | -1):
   return keys[next];
 }
 
+/** The clip a play-through moves on to after the one at `idx`: the next
+ * forward in time, which in the newest-first list is the *lower* index. Past
+ * the newest it loops back to the oldest, so the play-through never stops.
+ * Null with no other clip to move to (a single clip loops itself). */
+export function clipAfter(clips: ClipView[], idx: number): ClipView | null {
+  if (idx < 0 || clips.length < 2) return null;
+  return clips[idx > 0 ? idx - 1 : clips.length - 1];
+}
+
 /** Where the selection goes once the `removed` clips leave the list (trashed,
  * restored, deleted): the next clip in play order after `fromKey` that wasn't
  * removed, else the nearest earlier one that wasn't, else nothing. `clips` is

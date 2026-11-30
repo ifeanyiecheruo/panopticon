@@ -18,6 +18,9 @@ interface ClipPlayerProps {
    * queued straight after this clip on the same stream, so playback rolls into
    * it without a cut. */
   nextClip?: ClipView | null;
+  /** Play the clip again from its start when the stream ends, rather than
+   * stopping - the caller's play-through loop with only this clip to loop. */
+  loop?: boolean;
 }
 
 function clipId(clip: ClipView | null | undefined): string | null {
@@ -115,7 +118,7 @@ function saveContrast(on: boolean) {
  * the video as recorded. The video is still the one decoder and timeline;
  * nothing is swapped.
  */
-export function ClipPlayer({ clip, autoplay = false, onFinished, onStarted, nextClip }: ClipPlayerProps) {
+export function ClipPlayer({ clip, autoplay = false, onFinished, onStarted, nextClip, loop = false }: ClipPlayerProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const feederRef = useRef<SegmentFeeder | null>(null);
   // The clip the stream is showing. It moves on to nextClip as playback rolls
@@ -430,6 +433,14 @@ export function ClipPlayer({ clip, autoplay = false, onFinished, onStarted, next
   const handleEnded = () => {
     // Only the very end of the stream: with a nextClip queued, playback rolls
     // into it instead (checkRollover).
+    const v = videoRef.current;
+    if (loop && v) {
+      // Back to the clip's start, as the play button does after the end.
+      setPosition(0);
+      feederRef.current?.seek(clipBase());
+      void v.play().catch(() => {});
+      return;
+    }
     setPlaying(false);
     onFinished?.();
   };
