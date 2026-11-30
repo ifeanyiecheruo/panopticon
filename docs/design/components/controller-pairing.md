@@ -103,7 +103,7 @@ sentinel errors.
   its direct path fails, a detour through a relay. Measured from the dev PC to the Pixel 7 Pro, LAN
   and a direct Tailscale path were alike (30 vs 37ms a request, 6-11 Mbit/s each), so it ranks by
   network, not by ping. Before this, a one-tick LAN blip on 11-21 left the 7 Pro on Tailscale for
-  a week. An address with no port gets the phone's 8080 (`phoneapi.NormalizeAddress`). QR (which carries both) is
+  a week. QR (which carries both) is
   [`../../plan/qr-pairing.md`](../../plan/qr-pairing.md).
 - **Unpair vs Force unpair as two distinct actions** —
   [`0003`](../decisions/0003-pairing-and-unpairing.md): safe Unpair must keep local
