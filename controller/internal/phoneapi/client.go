@@ -409,12 +409,18 @@ type LiveStartResponse struct {
 }
 
 // LiveStart idempotently begins broadcasting. 409 (not in live mode) surfaces
-// as an *HTTPError.
-func (c *Client) LiveStart(ctx context.Context) (LiveStartResponse, error) {
+// as an *HTTPError. maxSize is the viewer's display box, "<w>x<h>" in physical
+// pixels, or "" for no preference - sent on start too so the phone's live
+// encoder opens at the right size rather than correcting itself a moment later.
+func (c *Client) LiveStart(ctx context.Context, maxSize string) (LiveStartResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, liveTimeout)
 	defer cancel()
+	var query url.Values
+	if maxSize != "" {
+		query = url.Values{"maxSize": {maxSize}}
+	}
 	var out LiveStartResponse
-	err := c.doJSON(ctx, http.MethodPost, "/api/live/start", nil, struct{}{}, &out)
+	err := c.doJSON(ctx, http.MethodPost, "/api/live/start", query, struct{}{}, &out)
 	return out, err
 }
 
@@ -429,10 +435,10 @@ type liveRetryBody struct {
 // a retryAfterMs hint (its camera is still arming — common on a cold
 // front-facing camera). It gives up after maxWait and returns the last error.
 // Any non-retryable error (409, unreachable, …) is returned immediately.
-func (c *Client) LiveStartAwaitReady(ctx context.Context, maxWait time.Duration) (LiveStartResponse, error) {
+func (c *Client) LiveStartAwaitReady(ctx context.Context, maxWait time.Duration, maxSize string) (LiveStartResponse, error) {
 	deadline := time.Now().Add(maxWait)
 	for attempt := 0; ; attempt++ {
-		out, err := c.LiveStart(ctx)
+		out, err := c.LiveStart(ctx, maxSize)
 		if err == nil {
 			return out, nil
 		}
@@ -477,16 +483,24 @@ func (c *Client) LiveStop(ctx context.Context) error {
 // the phone's LL-HLS blocking-reload query params (`_HLS_msn`/`_HLS_part`,
 // RFC 8216bis) — pass msn == nil for a plain, non-blocking reload. A 404
 // (live not started yet) surfaces as an *HTTPError with StatusCode 404 so the
-// proxy can pass it straight through.
-func (c *Client) LivePlaylist(ctx context.Context, msn, part *int) ([]byte, error) {
+// proxy can pass it straight through. maxSize is the viewer's display box,
+// "<w>x<h>" in physical pixels, or "" for no preference: the phone encodes the
+// live view no larger than its smallest current viewer needs.
+func (c *Client) LivePlaylist(ctx context.Context, msn, part *int, maxSize string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, liveTimeout)
 	defer cancel()
-	var query url.Values
+	query := url.Values{}
 	if msn != nil {
-		query = url.Values{"_HLS_msn": {strconv.Itoa(*msn)}}
+		query.Set("_HLS_msn", strconv.Itoa(*msn))
 		if part != nil {
 			query.Set("_HLS_part", strconv.Itoa(*part))
 		}
+	}
+	if maxSize != "" {
+		query.Set("maxSize", maxSize)
+	}
+	if len(query) == 0 {
+		query = nil
 	}
 	resp, err := c.request(ctx, http.MethodGet, "/live/live.m3u8", query, nil)
 	if err != nil {

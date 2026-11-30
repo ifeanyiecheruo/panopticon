@@ -40,6 +40,9 @@ func TestLiveProxy_Playlist(t *testing.T) {
 	}{
 		{name: "forwards blocking reload params", reqQuery: "?_HLS_msn=5&_HLS_part=2", wantQuery: "_HLS_msn=5&_HLS_part=2"},
 		{name: "plain reload has no blocking params", reqQuery: "", wantQuery: ""},
+		{name: "forwards the viewer's size hint", reqQuery: "?maxSize=1280x720", wantQuery: "maxSize=1280x720"},
+		{name: "hint alongside a blocking reload", reqQuery: "?maxSize=640x360&_HLS_msn=5", wantQuery: "_HLS_msn=5&maxSize=640x360"},
+		{name: "drops a malformed hint", reqQuery: "?maxSize=huge", wantQuery: ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

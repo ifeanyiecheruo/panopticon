@@ -62,11 +62,13 @@ Linked to their row in [`architecture.md` §1.4](../architecture.md#14-acronyms-
 ## 2. Design overview
 
 `App` moves a phone into/out of `live` with a retry that tolerates the cold-camera arming `503`;
-a recording phone is not moved - it streams off its recording encoder
+a recording phone is not moved - it streams while it records
 ([`0016`](../decisions/0016-live-off-the-recording-encoder.md)). `liveproxy` serves the feed same-origin, forwarding
-LL-HLS's blocking-reload query params and byte-range part fetches and relaying whatever
-status/`Content-Range` the phone returns. `LivePreview.tsx` plays it with LL-HLS-tuned hls.js
-config + a stall watchdog + a latency-ratchet reset.
+LL-HLS's blocking-reload query params, the player's `maxSize` hint and byte-range part fetches and
+relaying whatever status/`Content-Range` the phone returns. `LivePreview.tsx` plays it with
+LL-HLS-tuned hls.js config + a stall watchdog + a latency-ratchet reset, and adds its on-screen
+size in physical pixels to every playlist request as `maxSize`, so the phone encodes the live view
+no larger than its smallest viewer needs ([`0018`](../decisions/0018-live-view-own-encoder.md)).
 `CameraControls.tsx` is the ported phone Preview-screen UI, capability-gated to
 `GET /api/camera/capabilities`. Rects it collects (zoom, focus, exposure) are sent exactly as
 drawn, in viewer coordinates; the phone resolves them.
@@ -130,6 +132,9 @@ drawn, in viewer coordinates; the phone resolves them.
 - **Stills while recording; zoom unfrozen** — [`0015`](../decisions/0015-recording-stills.md).
 - **Live video while recording, off the recording encoder; stills as the fallback** —
   [`0016`](../decisions/0016-live-off-the-recording-encoder.md).
+- **The live view sized for its smallest viewer and the phone's heat** —
+  [`0018`](../decisions/0018-live-view-own-encoder.md): the player hints its size; the phone's own
+  small live encoder follows.
 - **Camera control on the live surface** —
   [`0008`](../decisions/0008-camera-control-and-multi-camera.md),
   [`0012`](../decisions/0012-ux-shape.md): the ported phone Preview interactions

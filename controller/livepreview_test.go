@@ -18,6 +18,8 @@ type fakeLivePhone struct {
 	modesSet    []string // every POST /api/mode body, in order
 	liveStarts  int
 	liveStops   int
+	// startHints is each live start's maxSize query value ("" when absent).
+	startHints []string
 }
 
 func (f *fakeLivePhone) serve(t *testing.T) *httptest.Server {
@@ -41,6 +43,7 @@ func (f *fakeLivePhone) serve(t *testing.T) *httptest.Server {
 			json.NewEncoder(w).Encode(map[string]string{"mode": body.Mode})
 		case "/api/live/start":
 			f.liveStarts++
+			f.startHints = append(f.startHints, r.URL.Query().Get("maxSize"))
 			if f.mode == "standby" || (f.mode == "record" && f.refuseInRec) {
 				w.WriteHeader(http.StatusConflict)
 				w.Write([]byte(`{"error":"phone is warm (thermal moderate): no live view while recording, stills only"}`))
@@ -70,7 +73,7 @@ func TestStartLivePreview_WhileRecording_StreamsWithoutModeChange(t *testing.T) 
 	phone := &fakeLivePhone{mode: "record"}
 	app := newLivePreviewTestApp(t, phone)
 
-	res := app.StartLivePreview("phone1")
+	res := app.StartLivePreview("phone1", "")
 	if !res.OK || res.PlaylistPath != "/live/phone1/live.m3u8" {
 		t.Fatalf("StartLivePreview = %+v, want ok with the playlist path", res)
 	}
@@ -92,7 +95,7 @@ func TestStartLivePreview_RecordingPhoneDeclines_ReportsRecording(t *testing.T) 
 	phone := &fakeLivePhone{mode: "record", refuseInRec: true}
 	app := newLivePreviewTestApp(t, phone)
 
-	res := app.StartLivePreview("phone1")
+	res := app.StartLivePreview("phone1", "")
 	if res.OK || res.Outcome != "recording" {
 		t.Fatalf("StartLivePreview = %+v, want Outcome recording", res)
 	}
@@ -110,7 +113,7 @@ func TestStopLivePreview_PhoneStartedRecording_LeavesItRecording(t *testing.T) {
 	phone := &fakeLivePhone{mode: "standby"}
 	app := newLivePreviewTestApp(t, phone)
 
-	if res := app.StartLivePreview("phone1"); !res.OK {
+	if res := app.StartLivePreview("phone1", ""); !res.OK {
 		t.Fatalf("StartLivePreview = %+v", res)
 	}
 	phone.mu.Lock()
@@ -131,7 +134,7 @@ func TestStopLivePreview_FromLive_RestoresPriorMode(t *testing.T) {
 	phone := &fakeLivePhone{mode: "standby"}
 	app := newLivePreviewTestApp(t, phone)
 
-	if res := app.StartLivePreview("phone1"); !res.OK {
+	if res := app.StartLivePreview("phone1", ""); !res.OK {
 		t.Fatalf("StartLivePreview = %+v", res)
 	}
 	if err := app.StopLivePreview("phone1"); err != nil {
@@ -174,5 +177,25 @@ func TestStopRecordingToLive_OlderPhone_FallsBackToStandby(t *testing.T) {
 	}
 	if phone.mode != "standby" {
 		t.Errorf("mode = %s, want standby (modes set: %v)", phone.mode, phone.modesSet)
+	}
+}
+
+// TestStartLivePreview_PassesTheViewerHint: the player's size reaches the phone's start request,
+// so its live encoder opens at that size; a malformed one is dropped, not forwarded.
+func TestStartLivePreview_PassesTheViewerHint(t *testing.T) {
+	for _, tc := range []struct{ mode, hint, want string }{
+		{"record", "440x16384", "440x16384"},
+		{"live", "880x495", "880x495"},
+		{"record", "huge", ""},
+		{"record", "", ""},
+	} {
+		phone := &fakeLivePhone{mode: tc.mode}
+		app := newLivePreviewTestApp(t, phone)
+		if res := app.StartLivePreview("phone1", tc.hint); !res.OK {
+			t.Fatalf("%s/%q: StartLivePreview = %+v", tc.mode, tc.hint, res)
+		}
+		if len(phone.startHints) != 1 || phone.startHints[0] != tc.want {
+			t.Errorf("%s/%q: start hints = %q, want [%q]", tc.mode, tc.hint, phone.startHints, tc.want)
+		}
 	}
 }
