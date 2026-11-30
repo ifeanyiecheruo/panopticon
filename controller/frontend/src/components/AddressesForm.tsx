@@ -15,12 +15,22 @@ const REACH_NOTE: Record<string, string> = {
   error: 'not a phone',
 };
 
+/** The network an address reaches the phone over (phoneaddr.Kind), cheapest first. */
+const KIND_LABEL: Record<string, string> = {
+  lan: 'LAN',
+  private: 'private network',
+  tailscale: 'Tailscale',
+  internet: 'internet',
+  unknown: "doesn't resolve",
+};
+
 // Bare addresses read better, and NormalizeAddress puts the http:// back.
 const display = (a: string) => a.replace(/^http:\/\//, '');
 
 /** Every address the controller knows this phone at. Edit one in place when the
- * phone's IP changes, or list several (wifi + VPN): the controller uses the one
- * that last answered and moves to another when it stops. */
+ * phone's IP changes, or list several (wifi + VPN): the controller uses the
+ * cheapest that answers - the LAN before Tailscale before the internet - moves
+ * to another when it stops, and back to a cheaper one when that answers again. */
 export function AddressesForm({ phoneId, activeAddress, onSaved }: Props) {
   const [saved, setSaved] = useState<PhoneAddressView[] | null>(null);
   const [draft, setDraft] = useState<string[]>([]);
@@ -86,7 +96,9 @@ export function AddressesForm({ phoneId, activeAddress, onSaved }: Props) {
               onInput={(e) => setDraft(draft.map((x, j) => (j === i ? (e.target as HTMLInputElement).value : x)))}
             />
             <span className="addr-note">
-              {s?.active ? 'in use' : s?.reach ? REACH_NOTE[s.reach] ?? '' : ''}
+              {s && [KIND_LABEL[s.kind] ?? '', s.active ? 'in use' : s.reach ? REACH_NOTE[s.reach] ?? '' : '']
+                .filter(Boolean)
+                .join(' · ')}
             </span>
             <button
               className="btn small"

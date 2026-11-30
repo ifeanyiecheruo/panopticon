@@ -550,7 +550,7 @@ a{color:var(--accent);}
   font-family:"Consolas",monospace; font-size:12.5px; padding:7px 9px; border-radius:8px; width:100%;
 }
 .cfg-row input:focus, .cfg-row select:focus{outline:none; border-color:var(--accent-dim);}
-.addr-row{display:grid; grid-template-columns:1fr 110px auto; align-items:center; gap:10px; margin:8px 0;}
+.addr-row{display:grid; grid-template-columns:1fr 170px auto; align-items:center; gap:10px; margin:8px 0;}
 .addr-row input{
   background:var(--surface-2); border:1px solid var(--border-soft); color:var(--text);
   font-family:"Consolas",monospace; font-size:12.5px; padding:7px 9px; border-radius:8px; width:100%;

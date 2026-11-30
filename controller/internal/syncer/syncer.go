@@ -45,6 +45,10 @@ type Manager struct {
 	// probeInterval is how often each phone's purged clips are checked for
 	// eviction - see probeEvictions.
 	probeInterval time.Duration
+	// addressCheckInterval is how often a phone answering at a dearer address
+	// than it has (Tailscale, after a LAN blip) is checked at its cheaper ones
+	// - see phoneaddr.Improve. Addresses change rarely, so not often.
+	addressCheckInterval time.Duration
 
 	mu       sync.Mutex
 	cancels  map[string]context.CancelFunc // phoneID -> stop this phone's goroutine
@@ -60,14 +64,24 @@ type Manager struct {
 // they're easy to tune without touching the loop logic.
 func NewManager(store *dbstore.Store, dirs appdirs.Dirs, interval time.Duration, gapMs int64, probeInterval time.Duration) *Manager {
 	return &Manager{
-		store:         store,
-		dirs:          dirs,
-		interval:      interval,
-		gapMs:         gapMs,
-		probeInterval: probeInterval,
-		cancels:       make(map[string]context.CancelFunc),
+		store:                store,
+		dirs:                 dirs,
+		interval:             interval,
+		gapMs:                gapMs,
+		probeInterval:        probeInterval,
+		addressCheckInterval: DefaultAddressCheckInterval,
+		cancels:              make(map[string]context.CancelFunc),
 	}
 }
+
+// DefaultAddressCheckInterval is how often a phone on a dearer address than
+// it has is checked at its cheaper ones (on top of right after the controller
+// starts, and whenever it stops answering).
+const DefaultAddressCheckInterval = time.Hour
+
+// SetAddressCheckInterval changes how often phones are checked at cheaper
+// addresses (see addressCheckInterval). Call before Start.
+func (m *Manager) SetAddressCheckInterval(d time.Duration) { m.addressCheckInterval = d }
 
 // Start launches the supervisor: an immediate reconciliation of DB phones
 // against running goroutines, repeated every few seconds so a newly paired
@@ -140,13 +154,24 @@ func (m *Manager) reconcile() {
 // unpaired and reconcile() cancelled just this one). Every m.probeInterval,
 // a tick whose sync pass reached the phone also probes its purged clips for
 // eviction - riding the sync tick means an unreachable phone is never probed.
+//
+// A tick that reached the phone also checks, on the first tick and then every
+// m.addressCheckInterval, whether a cheaper address of the phone's answers
+// too, and moves it there (phoneaddr.Improve). Losing the phone is handled in
+// runOnce, which fails over to the cheapest address that answers.
 func (m *Manager) syncLoop(ctx context.Context, phoneID string) {
-	var lastProbe time.Time
+	var lastProbe, lastAddressCheck time.Time
 	tick := func() {
 		client, reached := m.runOnce(ctx, phoneID)
 		if reached && time.Since(lastProbe) >= m.probeInterval {
 			lastProbe = time.Now()
 			m.probeEvictions(ctx, client, phoneID)
+		}
+		if reached && time.Since(lastAddressCheck) >= m.addressCheckInterval {
+			lastAddressCheck = time.Now()
+			if phone, err := m.store.GetPhone(phoneID); err == nil {
+				phoneaddr.Improve(ctx, m.store, phone)
+			}
 		}
 	}
 	tick()
@@ -180,8 +205,8 @@ func (m *Manager) runOnce(ctx context.Context, phoneID string) (client *phoneapi
 	resp, err := client.Segments(ctx, phone.SyncCursorMs)
 	if errors.Is(err, phoneapi.ErrUnreachable) {
 		// Its address may have changed: if another of its known addresses
-		// reaches it, that becomes the address in use, for every other
-		// caller too, and this tick goes on there.
+		// reaches it, the cheapest that does becomes the address in use, for
+		// every other caller too, and this tick goes on there.
 		if moved, ok := phoneaddr.Failover(ctx, m.store, phone); ok {
 			phone = moved
 			client = phoneapi.New(phone.BaseURL, phone.Token)
